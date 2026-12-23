@@ -51,7 +51,7 @@ gemini:
   model_name: "gemini-helium"
   thinking_level: "LOW"
   max_output_tokens: 1536
-  temperature: 0.7
+  temperature: 0.5
   connect_timeout_s: 2.5
   ttft_timeout_s: 7.0
   read_timeout_s: 30.0
@@ -85,3 +85,9 @@ telemetry:
   flush_interval_seconds: 30.0
   email_from: "vgariepy339@gmail.com"
   email_to: "vincent.gariepy@gmail.com"
+
+addresses:
+  env_prefix: "GOOGLE_API_"
+  env_suffix: "_ADDRESS"
+  shared_aliases:
+    gilles_address: "chantal_address"

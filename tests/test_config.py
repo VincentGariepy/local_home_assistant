@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import tempfile
 import unittest
 from collections.abc import Callable
@@ -8,6 +9,7 @@ from pathlib import Path
 
 from core.config import (
     AddressesConfig,
+    AddressesSettingsConfig,
     AppConfig,
     WakeWordEntry,
     load_addresses,
@@ -33,9 +35,15 @@ class TestConfigLoading(unittest.TestCase):
         self.assertEqual(cfg.stt.model_arch, "SMALL_STREAMING")
         self.assertEqual((cfg.llm.model_name, cfg.llm.context_limit), ("LFM3-1.7B", 4096))
         self.assertEqual(
-            (cfg.gemini.model_name, cfg.gemini.thinking_level), ("gemini-helium", "LOW")
+            (cfg.gemini.model_name, cfg.gemini.thinking_level, cfg.gemini.temperature),
+            ("gemini-helium", "LOW", 0.5),
         )
         self.assertEqual((cfg.tts.engine, cfg.search.provider), ("ptts", "brave"))
+        self.assertEqual(
+            (cfg.addresses.env_prefix, cfg.addresses.env_suffix),
+            ("GOOGLE_API_", "_ADDRESS"),
+        )
+        self.assertEqual(dict(cfg.addresses.shared_aliases), {"gilles_address": "chantal_address"})
 
         prompts = load_prompts()
         self.assertIn("Quebec", prompts.system_prompt("neutral"))
@@ -44,45 +52,60 @@ class TestConfigLoading(unittest.TestCase):
         self.assertTrue(prompts.greetings.for_tone("neutral"))
         self.assertTrue(prompts.greetings.for_tone("sassy"))
 
-    def test_addresses_resolve_nicknames_aliases_and_nfd(self) -> None:
-        addr = load_addresses(REPO_ROOT / "config/addresses.example.yaml")
+    def test_load_addresses_from_env_and_shared_aliases(self) -> None:
+        settings = load_config().addresses
         home = "123 Rue Sainte-Catherine Ouest, Montreal, QC"
-        work = "1000 Rue de la Gauchetiere Ouest, Montreal, QC"
+        chantal = "42 Rue Principale, Longueuil, QC"
+        addr = load_addresses(
+            settings,
+            environ={
+                "GOOGLE_API_HOME_ADDRESS": f"  {home}  ",
+                "GOOGLE_API_CHANTAL_ADDRESS": chantal,
+                "GOOGLE_API_WORK_ADDRESS": "   ",
+                "GOOGLE_API__ADDRESS": "ignored",
+                "GOOGLE_API_KEY": "secret",
+                "OTHER_HOME_ADDRESS": "ignored",
+            },
+        )
+        self.assertEqual(
+            dict(addr.locations),
+            {"home_address": home, "chantal_address": chantal, "gilles_address": chantal},
+        )
         self.assertEqual(addr.resolve("home_address"), home)
         self.assertEqual(addr.resolve("Home"), home)
         self.assertEqual(addr.resolve("  HOME   Address "), home)
-        self.assertEqual(addr.resolve("work"), work)
-        self.assertEqual(addr.resolve("500 Decarry Blvd, Long  Way"), "500 Décarie Blvd, Longueuil")
-        self.assertEqual(addr.resolve("belong way"), "belong way")
+        self.assertEqual(addr.resolve("chantal"), chantal)
+        self.assertEqual(addr.resolve("gilles"), chantal)
+        self.assertEqual(addr.resolve("  Gilles Address "), chantal)
+        self.assertEqual(addr.resolve("  500 Main St, Montreal  "), "500 Main St, Montreal")
         self.assertEqual(addr.resolve("   "), "")
 
+        missing_target = load_addresses(settings, environ={"GOOGLE_API_HOME_ADDRESS": home})
+        self.assertEqual(dict(missing_target.locations), {"home_address": home})
+        self.assertEqual(missing_target.resolve("gilles"), "gilles")
+
+        override = load_addresses(
+            settings,
+            environ={
+                "GOOGLE_API_CHANTAL_ADDRESS": chantal,
+                "GOOGLE_API_GILLES_ADDRESS": "99 Rue Neuve, Montreal, QC",
+            },
+        )
+        self.assertEqual(override.resolve("gilles"), "99 Rue Neuve, Montreal, QC")
+        self.assertEqual(override.resolve("chantal"), chantal)
+
+    def test_addresses_symmetric_lookup_and_nfd(self) -> None:
         custom = AddressesConfig(
             locations={
                 "home": "10 Rue Peel, Montreal, QC",
-                "Décarie": "200 Boul Décarie, Montreal, QC",
-            },
-            phonetic_aliases={
-                "st catherine": "Sainte-Catherine",
-                "catherine": "Sainte-Catherine",
-                "de\u0301carry": "Décarie",
-            },
+                "Décarie": "200 Boul De\u0301carie, Montreal, QC",
+            }
         )
         self.assertEqual(custom.resolve("home_address"), "10 Rue Peel, Montreal, QC")
-        self.assertEqual(custom.resolve("st catherine"), "Sainte-Catherine")
-        self.assertEqual(custom.resolve("De\u0301carry"), "200 Boul Décarie, Montreal, QC")
+        self.assertEqual(custom.resolve("  Home  Address "), "10 Rue Peel, Montreal, QC")
         self.assertEqual(custom.resolve("De\u0301carie"), "200 Boul Décarie, Montreal, QC")
-
-    def test_addresses_omitted_or_null_aliases(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            p1 = Path(tmp) / "omitted.yaml"
-            p1.write_text("locations:\n  home_address: '1 Rue A'\n", encoding="utf-8")
-            self.assertEqual(load_addresses(p1).resolve("home"), "1 Rue A")
-
-            p2 = Path(tmp) / "null.yaml"
-            p2.write_text(
-                "locations:\n  home_address: '1 Rue A'\nphonetic_aliases: null\n", encoding="utf-8"
-            )
-            self.assertEqual(load_addresses(p2).resolve("Main St"), "Main St")
+        self.assertEqual(custom.resolve("De\u0301carie_address"), "200 Boul Décarie, Montreal, QC")
+        self.assertEqual(custom.resolve("_address"), "_address")
 
 
 class TestConfigValidation(unittest.TestCase):
@@ -93,7 +116,7 @@ class TestConfigValidation(unittest.TestCase):
         cases: tuple[tuple[str, str, type[Exception]], ...] = (
             ("missing", "audio: {}\n", KeyError),
             ("bool", base.replace("channels: 2", "channels: true"), TypeError),
-            ("nan", base.replace("temperature: 0.7", "temperature: .nan"), ValueError),
+            ("nan", re.sub(r"temperature: [\d.]+", "temperature: .nan", base, count=1), ValueError),
             ("top_extra", base + "\nextra_section: {}\n", ValueError),
             ("nested_extra", base.replace("max_results: 3", "max_results: 3\n  x: 1"), ValueError),
             ("voice_extra", base.replace('sassy: "Zoey"', 'sassy: "Zoey"\n    x: "Y"'), ValueError),
@@ -114,11 +137,6 @@ class TestConfigValidation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load_prompts(bp)
 
-            ba = Path(tmp) / "addr.yaml"
-            ba.write_text("locations:\n  home: '1 A'\nextra: 1\n", encoding="utf-8")
-            with self.assertRaises(ValueError):
-                load_addresses(ba)
-
     def test_invariants_fail_fast(self) -> None:
         cfg, prompts = load_config(), load_prompts()
         builders: list[tuple[str, Callable[[], object]]] = [
@@ -133,6 +151,9 @@ class TestConfigValidation(unittest.TestCase):
             ("onnx_ext", lambda: WakeWordEntry("hey_babe", "sassy", 0.5, "m.bin")),
             ("ctx", lambda: replace(cfg, session=replace(cfg.session, max_history_tokens=3900))),
             ("tone_note", lambda: replace(prompts, tone_switch_note="Switch to {tone} {extra}")),
+            ("addr_prefix", lambda: AddressesSettingsConfig("  ", "_ADDRESS")),
+            ("addr_alias", lambda: AddressesSettingsConfig("P_", "_S", {"a": "  "})),
+            ("addr_empty", lambda: AddressesConfig(locations={"home": "  "})),
         ]
         for label, build in builders:
             with self.subTest(invariant=label), self.assertRaises(ValueError):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import string
 import unicodedata
@@ -244,6 +245,18 @@ class TelemetryConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class AddressesSettingsConfig:
+    env_prefix: str
+    env_suffix: str
+    shared_aliases: Mapping[str, str] = MappingProxyType({})
+
+    def __post_init__(self) -> None:
+        _req_non_empty(env_prefix=self.env_prefix, env_suffix=self.env_suffix)
+        for alias, target in self.shared_aliases.items():
+            _check(bool(alias.strip()) and bool(target.strip()), "shared_aliases must be set")
+
+
+@dataclass(frozen=True, slots=True)
 class AppConfig:
     audio: AudioConfig
     wake_words: WakeWordsConfig
@@ -254,6 +267,7 @@ class AppConfig:
     tts: TTSConfig
     search: SearchConfig
     telemetry: TelemetryConfig
+    addresses: AddressesSettingsConfig
 
     def __post_init__(self) -> None:
         max_gen = max(self.llm.tier2_max_tokens, self.llm.tier3_max_tokens)
@@ -324,45 +338,24 @@ class PromptsConfig:
 @dataclass(frozen=True, slots=True)
 class AddressesConfig:
     locations: Mapping[str, str]
-    phonetic_aliases: Mapping[str, str] = MappingProxyType({})
 
     def __post_init__(self) -> None:
-        for mapping in (self.locations, self.phonetic_aliases):
-            for key, value in mapping.items():
-                _check(bool(key.strip()) and bool(value.strip()), "address entries must be set")
-
-    def _lookup_location(self, text: str) -> str | None:
-        key = _norm_key(text)
-        for name, address in self.locations.items():
-            if _norm_key(name) == key:
-                return address
-        if base := key.removesuffix("_address"):
-            for name, address in self.locations.items():
-                if _norm_key(name).removesuffix("_address") == base:
-                    return address
-        return None
+        for key, value in self.locations.items():
+            _check(bool(key.strip()) and bool(value.strip()), "address entries must be set")
 
     def resolve(self, query: str) -> str:
         cleaned = _nfc(query).strip()
         if not cleaned:
             return ""
-        if direct := self._lookup_location(cleaned):
-            return direct
-        if not self.phonetic_aliases:
-            return cleaned
-        alias_lookup = {
-            " ".join(_nfc(a).lower().split()): _nfc(t) for a, t in self.phonetic_aliases.items()
-        }
-        patterns = [
-            r"\s+".join(re.escape(tok) for tok in key.split())
-            for key in sorted(alias_lookup, key=len, reverse=True)
-        ]
-        # Single-pass alternation prevents replacement output from being re-substituted
-        combined = re.compile(rf"(?<!\w)(?:{'|'.join(patterns)})(?!\w)", re.IGNORECASE)
-        resolved = combined.sub(
-            lambda m: alias_lookup[" ".join(m.group(0).lower().split())], cleaned
-        )
-        return self._lookup_location(resolved) or resolved
+        key = _norm_key(cleaned)
+        for name, address in self.locations.items():
+            if _norm_key(name) == key:
+                return _nfc(address).strip()
+        if base := key.removesuffix("_address"):
+            for name, address in self.locations.items():
+                if _norm_key(name).removesuffix("_address") == base:
+                    return _nfc(address).strip()
+        return cleaned
 
 
 def _as_str_map(raw: object, label: str) -> dict[str, object]:
@@ -460,8 +453,29 @@ def load_prompts(path: Path = _REPO_ROOT / "config/prompts.yaml") -> PromptsConf
     return _from_mapping(PromptsConfig, _load_yaml_mapping(path))
 
 
-def load_addresses(path: Path = _REPO_ROOT / "config/addresses.yaml") -> AddressesConfig:
-    raw = _load_yaml_mapping(path)
-    if raw.get("phonetic_aliases") is None:
-        raw = {**raw, "phonetic_aliases": {}}
-    return _from_mapping(AddressesConfig, raw)
+def load_addresses(
+    settings: AddressesSettingsConfig,
+    environ: Mapping[str, str] | None = None,
+) -> AddressesConfig:
+    env = os.environ if environ is None else environ
+    pattern = re.compile(
+        rf"\A{re.escape(settings.env_prefix)}(.+){re.escape(settings.env_suffix)}\Z"
+    )
+    locations: dict[str, str] = {}
+    for key, raw_value in env.items():
+        match = pattern.match(key)
+        if match is None:
+            continue
+        name = _norm_key(match.group(1))
+        value = _nfc(raw_value).strip()
+        if name and value:
+            locations[f"{name}_address"] = value
+    for alias, target in settings.shared_aliases.items():
+        alias_key = _norm_key(alias)
+        target_key = _norm_key(target)
+        target_val = locations.get(target_key)
+        if target_val is None and (base := target_key.removesuffix("_address")):
+            target_val = locations.get(f"{base}_address")
+        if target_val is not None:
+            locations.setdefault(alias_key, target_val)
+    return AddressesConfig(locations=MappingProxyType(locations))

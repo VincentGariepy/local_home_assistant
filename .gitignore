@@ -223,7 +223,6 @@ __marimo__/
 .streamlit/secrets.toml
 
 # Local Home Assistant
-config/addresses.yaml
 logs/
 models/
 audio/fillers/*.wav
