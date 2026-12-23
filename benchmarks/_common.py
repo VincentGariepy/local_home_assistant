@@ -8,77 +8,43 @@ from pathlib import Path
 import httpx
 
 from core.config import AddressesSettingsConfig, PromptsConfig, Tone, load_addresses
+from tools.calc_tool import CALCULATE_TOOL_SCHEMA
+from tools.registry import JsonMap as JsonMap
+from tools.registry import ToolParam, ToolSchema
+from tools.timer_tool import TIMER_TOOL_SCHEMAS
 
-JsonMap = dict[str, object]
 DEFAULT_LOCATION_KEYS: tuple[str, ...] = (
     "home_address", "chantal_address", "olivia_address",
 )
 
-
-def _tool_schema(
-    name: str, description: str, properties: JsonMap, required: tuple[str, ...] = ()
-) -> JsonMap:
-    parameters: JsonMap = {
-        "type": "object", "properties": properties, "additionalProperties": False,
-    }
-    if required:
-        parameters["required"] = list(required)
-    function_def: JsonMap = {"name": name, "description": description, "parameters": parameters}
-    return {"type": "function", "function": function_def}
-
-
-TOOLS: tuple[JsonMap, ...] = (
-    _tool_schema(
-        name="add_timer",
-        description="Start a named local countdown timer.",
-        properties={
-            "name": {"type": "string"},
-            "seconds": {"type": "integer", "default": 0},
-            "minutes": {"type": "integer", "default": 0},
-            "hours": {"type": "integer", "default": 0},
-        },
-        required=("name",),
-    ),
-    _tool_schema(
-        name="list_timers", description="List active timers and remaining time.", properties={}
-    ),
-    _tool_schema(
-        name="delete_timer", description="Cancel an active timer by name.",
-        properties={"name": {"type": "string"}}, required=("name",),
-    ),
-    _tool_schema(
+_WEB_TOOL_SCHEMAS: tuple[ToolSchema, ...] = (
+    ToolSchema(
         name="get_weather",
         description="Fetch current, hourly, or daily weather forecast for a location.",
-        properties={
-            "kind": {
-                "type": "string", "enum": ["current", "hourly", "daily"], "default": "current",
-            },
-            "location": {"type": "string", "default": "home_address"},
-            "days": {"type": "integer", "default": 3},
-        },
+        params=(
+            ToolParam("kind", "string", default="current", enum=("current", "hourly", "daily")),
+            ToolParam("location", "string", default="home_address"),
+            ToolParam("days", "integer", default=3),
+        ),
     ),
-    _tool_schema(
+    ToolSchema(
         name="get_route",
         description="Estimate driving time and distance with live traffic.",
-        properties={
-            "destination": {"type": "string"},
-            "origin": {"type": "string", "default": "home_address"},
-        },
-        required=("destination",),
-    ),
-    _tool_schema(
-        name="web_search", description="Search the live web for recent facts, sports, or news.",
-        properties={"query": {"type": "string"}}, required=("query",),
-    ),
-    _tool_schema(
-        name="calculate",
-        description=(
-            "Evaluate safe math, dates, or unit conversions. Examples: "
-            "'15 * 0.84', \"days_until('2026-12-25')\", \"convert(72, 'F', 'C')\"."
+        params=(
+            ToolParam("destination", "string", required=True),
+            ToolParam("origin", "string", default="home_address"),
         ),
-        properties={"expression": {"type": "string"}},
-        required=("expression",),
     ),
+    ToolSchema(
+        name="web_search",
+        description="Search the live web for recent facts, sports, or news.",
+        params=(ToolParam("query", "string", required=True),),
+    ),
+)
+
+TOOLS: tuple[JsonMap, ...] = tuple(
+    schema.to_openai_schema()
+    for schema in (*TIMER_TOOL_SCHEMAS, *_WEB_TOOL_SCHEMAS, CALCULATE_TOOL_SCHEMA)
 )
 
 
