@@ -1,0 +1,87 @@
+audio:
+  device_name_match: "ReSpeaker Lite"
+  sample_rate: 16000
+  channels: 2
+  capture_channel: 0
+  chunk_samples: 1280
+  drain_silence_ms: 200
+  follow_up_seconds: 15.0
+  wake_speech_check_seconds: 0.55
+  pre_trigger_buffer_ms: 0
+  alarm_max_seconds: 60.0
+  alarm_sound_path: "audio/rooster_alarm.wav"
+  fillers_dir: "audio/fillers"
+
+wake_words:
+  models_dir: "models/wake_words"
+  entries:
+    hey_jarvis_v0.1:
+      tone: "neutral"
+      threshold: 0.7
+      model_path: "models/wake_words/hey_jarvis_v0.1.onnx"
+    hey_babe:
+      tone: "sassy"
+      threshold: 0.1
+      model_path: "models/wake_words/hey_babe.onnx"
+
+stt:
+  model_arch: "SMALL_STREAMING"
+  language: "en"
+  update_interval: 0.2
+  max_utterance_seconds: 15.0
+  follow_up_rms_threshold: 0.015
+  follow_up_min_duration_seconds: 0.35
+
+llm:
+  base_url: "http://127.0.0.1:8080"
+  model_name: "LFM3-1.7B"
+  context_limit: 4096
+  turn1_temperature: 0.2
+  post_tool_temperature: 0.65
+  top_k: 50
+  repeat_penalty: 1.1
+  tier2_max_tokens: 250
+  tier3_max_tokens: 600
+  tier3_thinking_budget: 300
+  tier3_watchdog_seconds: 10.0
+  connect_timeout_s: 3.0
+  read_timeout_s: 30.0
+
+gemini:
+  model_name: "gemini-helium"
+  thinking_level: "LOW"
+  max_output_tokens: 1536
+  temperature: 0.7
+  connect_timeout_s: 2.5
+  ttft_timeout_s: 7.0
+  read_timeout_s: 30.0
+
+session:
+  memory_timeframe_seconds: 300.0
+  max_history_tokens: 1200
+  max_history_turns: 6
+  evict_turn_chunk: 3
+  tool_output_max_tokens: 250
+  max_tool_retries: 2
+
+tts:
+  engine: "ptts"
+  max_clause_chars: 150
+  num_threads: 1
+  output_sample_rate: 24000
+  voices:
+    neutral: "Freya"
+    sassy: "Zoey"
+
+search:
+  provider: "brave"
+  max_results: 3
+  rate_limit_seconds: 1.05
+  timeout_s: 6.0
+
+telemetry:
+  logs_dir: "logs"
+  tmpfs_dir: "/dev/shm/local_home_assistant"
+  flush_interval_seconds: 30.0
+  email_from: "vgariepy339@gmail.com"
+  email_to: "vincent.gariepy@gmail.com"
