@@ -7,21 +7,21 @@ import statistics
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Protocol
+from types import MappingProxyType
 
 import httpx
 import numpy as np
-import onnxruntime  # type: ignore[import-untyped]  # noqa: F401  # load before sherpa_onnx
 from numpy.typing import NDArray
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from benchmarks import _audio as audio_io
+from audio import pcm
+from audio.tts import DEFAULT_KOKORO_DIR, TTSEngine, create_tts_engine
 from benchmarks._common import iter_sse_json, read_memory_mb, read_soc_temp_c
 from core.config import AppConfig, Tone, load_config
 
@@ -66,70 +66,6 @@ PHRASES: tuple[Phrase, ...] = (
            "Oh sure, because checking the window yourself is way too much cardio. "
            "Grab a real coat."),
 )
-
-
-class _TTSEngine(Protocol):
-    sample_rate: int
-    def synthesize(
-        self, text: str, tone: Tone, on_chunk: Callable[[NDArray[np.float32]], None]
-    ) -> None: ...
-
-
-class _PttsEngine:
-    def __init__(self, threads: int, voices: dict[Tone, str], quant: str | None) -> None:
-        import ptts
-
-        # Global thread pool is sized once before first TTS load
-        ptts.set_num_threads(threads)
-        self._tts = ptts.TTS(lang="en", voice=voices["neutral"], quant=quant)
-        self.sample_rate = int(self._tts.sample_rate)
-        self._voices = voices
-
-    def synthesize(
-        self, text: str, tone: Tone, on_chunk: Callable[[NDArray[np.float32]], None]
-    ) -> None:
-        with self._tts.stream(text, voice=self._voices[tone]) as stream:
-            for chunk in stream:
-                if (arr := np.asarray(chunk, dtype=np.float32).reshape(-1)).size > 0:
-                    on_chunk(arr)
-
-
-class _KokoroEngine:
-    def __init__(self, threads: int, kokoro_dir: Path, sids: dict[Tone, int]) -> None:
-        import sherpa_onnx  # type: ignore[import-untyped]
-
-        def _pick(*names: str) -> Path | None:
-            return next((p for n in names if (p := kokoro_dir / n).is_file()), None)
-
-        model = _pick("model.int8.onnx", "model.onnx")
-        lex = _pick("lexicon-us-en.txt", "lexicon.txt")
-        voices = kokoro_dir / "voices.bin"
-        tokens = kokoro_dir / "tokens.txt"
-        data_dir = kokoro_dir / "espeak-ng-data"
-        if model is None or not voices.is_file() or not tokens.is_file() or not data_dir.is_dir():
-            raise FileNotFoundError(f"Missing Kokoro files or espeak-ng-data in {kokoro_dir}")
-        k_cfg = sherpa_onnx.OfflineTtsKokoroModelConfig(
-            model=str(model), voices=str(voices), tokens=str(tokens),
-            data_dir=str(data_dir), lexicon=str(lex) if lex is not None else "",
-        )
-        m_cfg = sherpa_onnx.OfflineTtsModelConfig(kokoro=k_cfg, num_threads=threads, provider="cpu")
-        tts_cfg = sherpa_onnx.OfflineTtsConfig(model=m_cfg, max_num_sentences=1, silence_scale=0.2)
-        if not tts_cfg.validate():
-            raise ValueError(f"Invalid Kokoro OfflineTtsConfig for {kokoro_dir}")
-        self._tts = sherpa_onnx.OfflineTts(tts_cfg)
-        self.sample_rate = int(self._tts.sample_rate)
-        self._sids = sids
-
-    def synthesize(
-        self, text: str, tone: Tone, on_chunk: Callable[[NDArray[np.float32]], None]
-    ) -> None:
-        def _cb(samples: NDArray[np.float32], _progress: float) -> int:
-            # Copy out of sherpa-onnx C++ buffer before callback returns
-            arr = np.array(samples, dtype=np.float32, copy=True).reshape(-1)
-            if arr.size > 0:
-                on_chunk(arr)
-            return 1
-        self._tts.generate(text, sid=self._sids[tone], speed=1.0, callback=_cb)
 
 
 def _parse_pair(raw: str, label: str) -> tuple[str, str]:
@@ -188,10 +124,9 @@ def _concurrent_llm(url: str | None, model: str) -> Iterator[_LlmLoadStats | Non
 
 
 def _run_phrase(
-    engine: _TTSEngine, phrase: Phrase, *, out_stream: audio_io.AudioStream | None,
+    engine: TTSEngine, phrase: Phrase, *, out_stream: pcm.AudioStream | None,
     dst_rate: int, drain_ms: int, save_dir: Path | None,
 ) -> PhraseResult:
-    collected: list[NDArray[np.float32]] = []
     play_q: queue.Queue[NDArray[np.float32] | None] | None = None
     play_err: list[Exception] = []
     player: threading.Thread | None = None
@@ -200,10 +135,10 @@ def _run_phrase(
         play_q = local_q
         def _play() -> None:
             try:
-                for pcm in audio_io.resample_stream_to_stereo_s16(
+                for buf in pcm.resample_stream_to_stereo_s16(
                     iter(local_q.get, None), engine.sample_rate, dst_rate, drain_ms
                 ):
-                    out_stream.write(pcm)
+                    out_stream.write(buf)
             except Exception as exc:
                 play_err.append(exc)
         player = threading.Thread(target=_play, name="tts-playback")
@@ -214,11 +149,10 @@ def _run_phrase(
         nonlocal ttfa_ms
         if ttfa_ms is None:
             ttfa_ms = (time.perf_counter() - t0) * 1000.0
-        collected.append(arr)
         if play_q is not None:
             play_q.put(arr)
     try:
-        engine.synthesize(phrase.text, phrase.tone, _on_chunk)
+        audio = engine.synthesize(phrase.text, phrase.tone, _on_chunk)
         synth_ms = (time.perf_counter() - t0) * 1000.0
     finally:
         if play_q is not None and player is not None:
@@ -226,12 +160,11 @@ def _run_phrase(
             player.join()
     if play_err:
         raise play_err[0]
-    if not collected:
+    if audio.size == 0:
         raise RuntimeError(f"TTS produced 0 audio samples for phrase {phrase.phrase_id!r}")
-    audio = np.concatenate(collected)
     audio_s = audio.size / engine.sample_rate
     if save_dir is not None:
-        audio_io.write_wav_mono_s16(save_dir / f"{phrase.phrase_id}.wav", audio, engine.sample_rate)
+        pcm.write_wav_mono_s16(save_dir / f"{phrase.phrase_id}.wav", audio, engine.sample_rate)
     final_ttfa = ttfa_ms if ttfa_ms is not None else synth_ms
     rtf = (synth_ms / 1000.0) / audio_s
     return PhraseResult(phrase.phrase_id, phrase.tone, final_ttfa, synth_ms, audio_s, rtf)
@@ -244,7 +177,7 @@ def _parse_args(argv: Sequence[str] | None, cfg: AppConfig) -> argparse.Namespac
     parser.add_argument("--threads", type=int, default=None)
     parser.add_argument("--ptts-voices", default=default_v)
     parser.add_argument("--ptts-quant", default=None)
-    parser.add_argument("--kokoro-dir", type=Path, default=Path("models/tts/kokoro-int8-en-v0_19"))
+    parser.add_argument("--kokoro-dir", type=Path, default=DEFAULT_KOKORO_DIR)
     parser.add_argument("--kokoro-sids", default="0,1")
     parser.add_argument("--play", action="store_true")
     parser.add_argument("--save-wavs", type=Path, default=None)
@@ -290,27 +223,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     threads = args.threads if args.threads is not None else (
         cfg.tts.num_threads if args.engine == "ptts" else 2
     )
-    if threads <= 0:
-        raise ValueError(f"--threads must be > 0, got {threads}")
-    engine: _TTSEngine
     if args.engine == "ptts":
         vn, vs = _parse_pair(args.ptts_voices, "--ptts-voices")
-        engine = _PttsEngine(threads, {"neutral": vn, "sassy": vs}, args.ptts_quant)
+        tts_cfg = replace(
+            cfg.tts, engine="ptts", num_threads=threads,
+            voices=MappingProxyType({"neutral": vn, "sassy": vs}),
+        )
+        engine = create_tts_engine(tts_cfg, ptts_quant=args.ptts_quant)
     else:
         sn, ss = _parse_pair(args.kokoro_sids, "--kokoro-sids")
-        engine = _KokoroEngine(threads, args.kokoro_dir, {"neutral": int(sn), "sassy": int(ss)})
+        tts_cfg = replace(
+            cfg.tts, engine="kokoro", num_threads=threads,
+            voices=MappingProxyType({"neutral": sn, "sassy": ss}),
+        )
+        engine = create_tts_engine(tts_cfg, kokoro_dir=args.kokoro_dir)
     # Un-timed warmup so lazy voice/runtime init does not skew first timed phrase
-    for tone in ("neutral", "sassy"):
-        engine.synthesize("Ready.", tone, lambda _arr: None)
+    engine.warmup()
     with ExitStack() as stack:
         llm_stats = stack.enter_context(
             _concurrent_llm(args.concurrent_llm_url, cfg.llm.model_name)
         )
-        out_stream: audio_io.AudioStream | None = None
+        out_stream: pcm.AudioStream | None = None
         if args.play:
-            pa = stack.enter_context(audio_io.open_pyaudio())
-            idx = audio_io.find_device_index(pa, cfg.audio.device_name_match, require_output=True)
-            out_stream = stack.enter_context(audio_io.open_audio_stream(
+            pa = stack.enter_context(pcm.open_pyaudio())
+            idx = pcm.find_device_index(pa, cfg.audio.device_name_match, require_output=True)
+            out_stream = stack.enter_context(pcm.open_audio_stream(
                 pa, idx, cfg.audio.sample_rate, cfg.audio.channels, is_input=False
             ))
         results = [

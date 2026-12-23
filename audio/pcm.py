@@ -27,27 +27,46 @@ class AudioDeviceQuery(Protocol):
 
 class AudioHost(AudioDeviceQuery, Protocol):
     def open(
-        self, *, format: int, channels: int, rate: int, input: bool = False, output: bool = False,
-        input_device_index: int | None = None, output_device_index: int | None = None,
+        self,
+        *,
+        format: int,
+        channels: int,
+        rate: int,
+        input: bool = False,
+        output: bool = False,
+        input_device_index: int | None = None,
+        output_device_index: int | None = None,
         frames_per_buffer: int = 1024,
     ) -> AudioStream: ...
     def terminate(self) -> None: ...
 
 
+def _channel_count(info: Mapping[str, object], key: str) -> int:
+    val = info.get(key, 0)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0
+    return int(val)
+
+
 def find_device_index(
-    pa: AudioDeviceQuery, name_match: str, *,
-    require_input: bool = False, require_output: bool = False,
+    pa: AudioDeviceQuery,
+    name_match: str,
+    *,
+    require_input: bool = False,
+    require_output: bool = False,
 ) -> int:
     needle = name_match.lower()
     available: list[str] = []
     for idx in range(int(pa.get_device_count())):
         info = pa.get_device_info_by_index(idx)
         name = str(info.get("name", ""))
-        in_ch = int(v) if isinstance(v := info.get("maxInputChannels", 0), (int, float)) else 0
-        out_ch = int(v) if isinstance(v := info.get("maxOutputChannels", 0), (int, float)) else 0
+        in_ch = _channel_count(info, "maxInputChannels")
+        out_ch = _channel_count(info, "maxOutputChannels")
         available.append(f"[{idx}] {name} (in={in_ch}, out={out_ch})")
-        if needle in name.lower() and (not require_input or in_ch > 0) and (
-            not require_output or out_ch > 0
+        if (
+            needle in name.lower()
+            and (not require_input or in_ch > 0)
+            and (not require_output or out_ch > 0)
         ):
             return idx
     listing = "\n  ".join(available) if available else "(none)"
@@ -67,26 +86,44 @@ def open_pyaudio() -> Iterator[AudioHost]:
 
 @contextmanager
 def open_audio_stream(
-    pa: AudioHost, dev_idx: int, rate: int, channels: int, *,
-    is_input: bool, chunk_samples: int = 1024,
+    pa: AudioHost,
+    dev_idx: int,
+    rate: int,
+    channels: int,
+    *,
+    is_input: bool,
+    chunk_samples: int = 1024,
 ) -> Iterator[AudioStream]:
     import pyaudio
 
     stream = pa.open(
-        format=int(pyaudio.paInt16), channels=channels, rate=rate, input=is_input,
-        output=not is_input, input_device_index=dev_idx if is_input else None,
-        output_device_index=None if is_input else dev_idx, frames_per_buffer=chunk_samples,
+        format=int(pyaudio.paInt16),
+        channels=channels,
+        rate=rate,
+        input=is_input,
+        output=not is_input,
+        input_device_index=dev_idx if is_input else None,
+        output_device_index=None if is_input else dev_idx,
+        frames_per_buffer=chunk_samples,
     )
     try:
         yield stream
     finally:
-        stream.stop_stream()
-        stream.close()
+        try:
+            stream.stop_stream()
+        finally:
+            stream.close()
 
 
 def extract_channel_s16(raw: bytes, channels: int, capture_channel: int) -> NDArray[np.int16]:
-    pcm = np.frombuffer(raw, dtype="<i2")
-    selected = pcm[capture_channel::channels] if channels > 1 else pcm
+    if channels <= 0 or not (0 <= capture_channel < channels):
+        raise ValueError(
+            f"invalid channel selection: capture_channel={capture_channel}, channels={channels}"
+        )
+    samples = np.frombuffer(raw, dtype="<i2")
+    if samples.size % channels != 0:
+        raise ValueError(f"PCM sample count {samples.size} is not divisible by channels={channels}")
+    selected = samples.reshape(-1, channels)[:, capture_channel]
     return np.ascontiguousarray(selected, dtype=np.int16)
 
 
@@ -109,29 +146,42 @@ def _mono_f32_to_s16(mono_f32: NDArray[np.float32]) -> NDArray[np.int16]:
 
 
 def to_stereo_int16(mono_f32: NDArray[np.float32]) -> bytes:
-    pcm = _mono_f32_to_s16(mono_f32)
-    return b"" if pcm.size == 0 else np.repeat(pcm[:, None], 2, axis=1).tobytes()
+    samples = _mono_f32_to_s16(mono_f32)
+    return b"" if samples.size == 0 else np.repeat(samples[:, None], 2, axis=1).tobytes()
 
 
 def resample_stream_to_stereo_s16(
-    chunks: Iterable[NDArray[np.float32]], src_rate: int,
-    dst_rate: int = 16000, drain_silence_ms: int = 200,
+    chunks: Iterable[NDArray[np.float32]],
+    src_rate: int,
+    dst_rate: int = 16000,
+    drain_silence_ms: int = 200,
 ) -> Iterator[bytes]:
     if src_rate <= 0 or dst_rate <= 0 or drain_silence_ms < 0:
-        raise ValueError(f"invalid rates/drain: src={src_rate}, dst={dst_rate}, {drain_silence_ms}")
+        raise ValueError(
+            f"invalid rates/drain: src={src_rate}, dst={dst_rate}, drain={drain_silence_ms}"
+        )
     rs = soxr.ResampleStream(src_rate, dst_rate, 1, "float32") if src_rate != dst_rate else None
     for chunk in chunks:
-        if (arr := np.asarray(chunk, dtype=np.float32).reshape(-1)).size == 0:
+        arr = np.asarray(chunk, dtype=np.float32).reshape(-1)
+        if arr.size == 0:
             continue
-        out = np.asarray(rs.resample_chunk(arr, last=False), np.float32) if rs is not None else arr
+        if rs is not None:
+            out = np.asarray(rs.resample_chunk(arr, last=False), dtype=np.float32)
+        else:
+            out = arr
         if out.size > 0:
             yield to_stereo_int16(out)
     if rs is not None:
-        tail = np.asarray(rs.resample_chunk(np.empty(0, dtype=np.float32), last=True), np.float32)
+        tail = np.asarray(
+            rs.resample_chunk(np.empty(0, dtype=np.float32), last=True),
+            dtype=np.float32,
+        )
         if tail.size > 0:
             yield to_stereo_int16(tail)
-    if drain_silence_ms > 0 and (frames := round(dst_rate * drain_silence_ms / 1000.0)) > 0:
-        yield bytes(frames * 4)
+    if drain_silence_ms > 0:
+        frames = round(dst_rate * drain_silence_ms / 1000.0)
+        if frames > 0:
+            yield bytes(frames * 4)
 
 
 def write_wav_mono_s16(path: Path, samples_f32: NDArray[np.float32], sample_rate: int) -> None:
