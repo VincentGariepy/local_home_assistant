@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import date
 
 import httpx
 
-from core.config import PromptsConfig, Tone
+from core.config import AddressesSettingsConfig, PromptsConfig, Tone, load_addresses
 
 JsonMap = dict[str, object]
+DEFAULT_LOCATION_KEYS: tuple[str, ...] = (
+    "home_address", "chantal_address", "olivia_address",
+)
 
 
 def _tool_schema(
@@ -44,9 +47,11 @@ TOOLS: tuple[JsonMap, ...] = (
     ),
     _tool_schema(
         name="get_weather",
-        description="Fetch current weather or multi-day forecast for a location.",
+        description="Fetch current, hourly, or daily weather forecast for a location.",
         properties={
-            "kind": {"type": "string", "enum": ["current", "forecast"], "default": "current"},
+            "kind": {
+                "type": "string", "enum": ["current", "hourly", "daily"], "default": "current",
+            },
             "location": {"type": "string", "default": "home_address"},
             "days": {"type": "integer", "default": 3},
         },
@@ -99,23 +104,80 @@ def clip_preview(text: str, limit: int = 58) -> str:
     return text.replace("\n", " ").strip()[:limit]
 
 
-def build_system_prompt(prompts: PromptsConfig, tone: Tone, suffix: str = "") -> str:
+def saved_location_keys(
+    settings: AddressesSettingsConfig, environ: Mapping[str, str] | None = None
+) -> tuple[str, ...]:
+    locations = load_addresses(settings, environ=environ).locations
+    keys = set(DEFAULT_LOCATION_KEYS) | set(locations)
+    return tuple(sorted(keys, key=lambda key: (key != "home_address", key)))
+
+
+def build_system_prompt(
+    prompts: PromptsConfig,
+    tone: Tone,
+    location_keys: tuple[str, ...] = (),
+) -> str:
     # Date-only (never HH:MM) keeps llama-server's KV prefix cache warm across turns
-    text = f"{prompts.system_prompt(tone)}\nToday's date is {date.today().isoformat()}."
-    return f"{text}\n{suffix}" if suffix else text
+    parts = [prompts.system_prompt(tone), f"Today's date is {date.today().isoformat()}."]
+    if location_keys:
+        keys = ", ".join(location_keys)
+        parts.append(
+            "Saved location keys (use these exact keys for home or known people, "
+            f"default to home_address): {keys}."
+        )
+    return "\n".join(parts)
 
 
-def tool_default_args(tool_name: str) -> JsonMap:
+def tool_parameters(tool_name: str) -> tuple[JsonMap, frozenset[str]]:
     for tool in TOOLS:
         fn = as_map(tool.get("function"))
         if fn.get("name") == tool_name:
-            props = as_map(as_map(fn.get("parameters")).get("properties"))
-            return {
-                key: prop["default"]
-                for key, raw_prop in props.items()
-                if "default" in (prop := as_map(raw_prop))
-            }
-    return {}
+            params = as_map(fn.get("parameters"))
+            props = as_map(params.get("properties"))
+            raw_req = params.get("required")
+            req = (
+                frozenset(key for key in raw_req if isinstance(key, str))
+                if isinstance(raw_req, list)
+                else frozenset()
+            )
+            return props, req
+    return {}, frozenset()
+
+
+def tool_names() -> frozenset[str]:
+    return frozenset(
+        name
+        for tool in TOOLS
+        if isinstance(name := as_map(tool.get("function")).get("name"), str)
+    )
+
+
+def tool_allowed_args(tool_name: str) -> frozenset[str]:
+    return frozenset(tool_parameters(tool_name)[0])
+
+
+def tool_default_args(tool_name: str) -> JsonMap:
+    return {
+        key: prop["default"]
+        for key, raw_prop in tool_parameters(tool_name)[0].items()
+        if "default" in (prop := as_map(raw_prop))
+    }
+
+
+def merge_tool_args(tool_name: str, raw_arguments: str) -> JsonMap | None:
+    try:
+        parsed: object = json.loads(raw_arguments)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    defaults = tool_default_args(tool_name)
+    merged: JsonMap = dict(defaults)
+    for key, value in parsed.items():
+        if value is None and key in defaults:
+            continue
+        merged[key] = value
+    return merged
 
 
 def iter_sse_json(response: httpx.Response, *, stop_token: str | None = None) -> Iterator[JsonMap]:

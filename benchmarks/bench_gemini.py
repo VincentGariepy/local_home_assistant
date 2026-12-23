@@ -24,6 +24,7 @@ from benchmarks._common import (
     clip_preview,
     iter_sse_json,
     parse_literal,
+    saved_location_keys,
 )
 from core.config import (
     AppConfig,
@@ -161,6 +162,10 @@ class _StreamState:
     out_tokens: int | None = None
     think_tokens: int | None = None
 
+    def mark_first_token(self) -> None:
+        if self.first_token_ts is None:
+            self.first_token_ts = time.perf_counter()
+
 
 def _consume_chunk(state: _StreamState, chunk: JsonMap) -> None:
     usage = as_map(chunk.get("usageMetadata"))
@@ -186,16 +191,19 @@ def _consume_chunk(state: _StreamState, chunk: JsonMap) -> None:
             state.leaked_thoughts += 1
             continue
         if isinstance(text := part.get("text"), str) and text:
-            if state.first_token_ts is None:
-                state.first_token_ts = time.perf_counter()
+            state.mark_first_token()
             state.text_parts.append(text)
         function_call = as_map(part.get("functionCall"))
         if isinstance(call_name := function_call.get("name"), str) and call_name:
-            if state.first_token_ts is None:
-                state.first_token_ts = time.perf_counter()
+            state.mark_first_token()
             state.calls.append(
                 GeminiToolCall(name=call_name, args=as_map(function_call.get("args")))
             )
+
+
+def _web_search_query(call: GeminiToolCall) -> str | None:
+    raw = call.args.get("query")
+    return raw.strip() if isinstance(raw, str) and raw.strip() else None
 
 
 @dataclass(slots=True)
@@ -205,12 +213,15 @@ class GeminiRunner:
     cfg: AppConfig
     prompts: PromptsConfig
     model: str
+    location_keys: tuple[str, ...] = ()
     last_brave_ts: float = 0.0
 
     def stream(
         self, contents: list[JsonMap], level: ThinkingLevel, *, with_tools: bool
     ) -> GeminiResult:
-        system_text = build_system_prompt(self.prompts, "neutral")
+        system_text = build_system_prompt(
+            self.prompts, "neutral", location_keys=self.location_keys
+        )
         payload: JsonMap = {
             "systemInstruction": {"parts": [{"text": system_text}]},
             "contents": contents,
@@ -230,6 +241,8 @@ class GeminiRunner:
         with self.client.stream(
             "POST", url, params={"alt": "sse"}, headers=headers, json=payload
         ) as resp:
+            if resp.is_error:
+                resp.read()
             resp.raise_for_status()
             for chunk in iter_sse_json(resp):
                 _consume_chunk(state, chunk)
@@ -274,7 +287,9 @@ class GeminiRunner:
 
     def _execute_tool_call(self, call: GeminiToolCall, brave_key: str | None) -> str:
         if call.name == "web_search":
-            query = str(call.args.get("query") or _SEARCH_PROMPT)
+            query = _web_search_query(call)
+            if query is None:
+                return "Error: missing required 'query' argument for web_search."
             return self.brave_search(query, brave_key) if brave_key else _SYNTHETIC_SEARCH
         return f"Synthetic result for {call.name}: ok."
 
@@ -286,7 +301,10 @@ class GeminiRunner:
                 try:
                     result = self.stream(contents, level, with_tools=False)
                 except httpx.HTTPStatusError as exc:
-                    if exc.response.status_code != 400:
+                    if (
+                        exc.response.status_code != 400
+                        or "thinking" not in exc.response.text.lower()
+                    ):
                         raise
                     outcomes.append(
                         LevelOutcome(
@@ -334,7 +352,11 @@ class GeminiRunner:
         contents.append({"role": "user", "parts": response_parts})
         second = self.stream(contents, level, with_tools=True)
         called_names = tuple(call.name for call in first.tool_calls)
-        passed = "web_search" in called_names and bool(second.text) and second.leaked_thoughts == 0
+        has_valid_search = any(
+            call.name == "web_search" and _web_search_query(call) is not None
+            for call in first.tool_calls
+        )
+        passed = has_valid_search and bool(second.text) and second.leaked_thoughts == 0
         return ToolLoopOutcome(
             source=source, called_tools=called_names,
             has_thought_signature=first.has_thought_signature, turn1_ttft_ms=first.ttft_ms,
@@ -436,9 +458,15 @@ def main() -> None:
     brave_key = None if args.no_brave else (os.environ.get("BRAVE_API_KEY", "").strip() or None)
     timeout = httpx.Timeout(cfg.gemini.read_timeout_s, connect=cfg.gemini.connect_timeout_s)
 
+    location_keys = saved_location_keys(cfg.addresses)
     with httpx.Client(timeout=timeout) as client:
         runner = GeminiRunner(
-            client=client, api_key=api_key, cfg=cfg, prompts=prompts, model=args.model
+            client=client,
+            api_key=api_key,
+            cfg=cfg,
+            prompts=prompts,
+            model=args.model,
+            location_keys=location_keys,
         )
         levels = runner.run_level_sweep(args.levels)
         loop = runner.run_tool_loop(brave_key)

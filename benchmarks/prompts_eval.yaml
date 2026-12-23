@@ -1,12 +1,49 @@
 cases:
   # Direct tool calls (all 7 flat tools from implementation_plan.md §4.3)
-  - {id: tool_weather, group: direct_tool, prompt: "How is the weather outside right now?", expected_tool: get_weather}
-  - {id: tool_route, group: direct_tool, prompt: "How long to drive to Chantal's place right now?", expected_tool: get_route}
-  - {id: tool_search, group: direct_tool, prompt: "Who won the Stanley Cup last year?", expected_tool: web_search}
-  - {id: tool_timer_add, group: direct_tool, prompt: "Set a ten minute pasta timer.", expected_tool: add_timer}
+  - id: tool_weather
+    group: direct_tool
+    prompt: "What is the weather?"
+    expected_tool: get_weather
+    expected_args: {kind: "current", location: "home_address"}
+
+  - id: tool_route_biodome
+    group: direct_tool
+    prompt: "How long to get to the Biodome right now?"
+    expected_tool: get_route
+    expected_args: {origin: "home_address", destination: {contains: "biodome"}}
+
+  - id: tool_route_person
+    group: direct_tool
+    prompt: "How long to drive to Chantal's place right now?"
+    expected_tool: get_route
+    expected_args: {origin: "home_address", destination: "chantal_address"}
+
+  - id: tool_search
+    group: direct_tool
+    prompt: "Who won the Stanley Cup last year?"
+    expected_tool: web_search
+    expected_args: {query: {contains: "stanley cup"}}
+
+  - id: tool_timer_add
+    group: direct_tool
+    prompt: "Set a ten minute pasta timer."
+    expected_tool: add_timer
+    expected_args: {name: {contains: "pasta"}}
+    expected_duration_seconds: 600
+
   - {id: tool_timer_list, group: direct_tool, prompt: "What timers do I have running?", expected_tool: list_timers}
-  - {id: tool_timer_delete, group: direct_tool, prompt: "Cancel my pasta timer.", expected_tool: delete_timer}
-  - {id: tool_calculate, group: direct_tool, prompt: "What is an 18 percent tip on 73 dollars and 40 cents?", expected_tool: calculate}
+
+  - id: tool_timer_delete
+    group: direct_tool
+    prompt: "Cancel my pasta timer."
+    expected_tool: delete_timer
+    expected_args: {name: {contains: "pasta"}}
+
+  - id: tool_calculate
+    group: direct_tool
+    prompt: "What is an 18 percent tip on 73 dollars and 40 cents?"
+    expected_tool: calculate
+    expected_args: {expression: {contains: ["73.4", "18"]}}
 
   # Tool abstention (must not invoke any tool)
   - {id: abstain_banter, group: abstention, prompt: "Hey, how is your day going?", expected_tool: null}
@@ -22,7 +59,7 @@ cases:
     synthetic_tool_result: "Montreal current: 4C cloudy, feels like 1C, wind 15 km/h."
     followup_prompt: "What about tomorrow?"
     followup_expected_tool: get_weather
-    followup_expected_arg: "forecast"
+    followup_expected_args: {kind: "daily", location: "home_address"}
 
   - id: multi_turn_pronoun_route
     group: multi_turn
@@ -31,7 +68,7 @@ cases:
     synthetic_tool_result: "Quebec City current: -3C light snow, wind 20 km/h."
     followup_prompt: "How long would it take to drive there right now?"
     followup_expected_tool: get_route
-    followup_expected_arg: "quebec"
+    followup_expected_args: {origin: "home_address", destination: {contains: "quebec"}}
 
   # Tool-error recovery (must not repeat identical broken call)
   - id: error_recovery_route

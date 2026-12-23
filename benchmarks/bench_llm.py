@@ -6,12 +6,11 @@ import statistics
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Literal, get_args
 
 import httpx
-import yaml
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -25,35 +24,18 @@ from benchmarks._common import (
     build_system_prompt,
     clip_preview,
     iter_sse_json,
-    parse_literal,
-    tool_default_args,
+    saved_location_keys,
+)
+from benchmarks._eval import (
+    EMPTY_ARGS,
+    EvalCase,
+    EvalGroup,
+    ExpectedArgValue,
+    canonical_call_signature,
+    check_tool_args,
+    load_eval_cases,
 )
 from core.config import AppConfig, PromptsConfig, Tone, load_config, load_prompts
-
-EvalGroup = Literal[
-    "direct_tool", "abstention", "multi_turn", "error_recovery", "tone", "tier3_thinking"
-]
-_EVAL_GROUPS: tuple[EvalGroup, ...] = get_args(EvalGroup)
-_TONES: tuple[Tone, ...] = get_args(Tone)
-_ALLOWED_CASE_KEYS = frozenset({
-    "id", "group", "prompt", "tone", "expected_tool", "thinking", "synthetic_tool_result",
-    "followup_prompt", "followup_expected_tool", "followup_expected_arg", "followup_tone",
-})
-
-
-@dataclass(frozen=True, slots=True)
-class EvalCase:
-    case_id: str
-    group: EvalGroup
-    prompt: str
-    tone: Tone
-    expected_tool: str | None
-    thinking: bool
-    synthetic_tool_result: str | None
-    followup_prompt: str | None
-    followup_expected_tool: str | None
-    followup_expected_arg: str | None
-    followup_tone: Tone | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,66 +112,35 @@ class CliArgs:
     json_out: Path | None
 
 
-def _optional_str(item: JsonMap, key: str, prefix: str) -> str | None:
-    value = item.get(key)
-    if value is None or isinstance(value, str):
-        return value
-    raise TypeError(f"{prefix}.{key} must be str or null, got {type(value).__name__}")
+def _result_preview(result: StreamResult) -> str:
+    if result.content.strip():
+        return clip_preview(result.content)
+    if result.tool_calls:
+        call = result.tool_calls[0]
+        return clip_preview(f"tool:{call.name}({call.arguments})")
+    return ""
 
 
-def _load_cases(path: Path) -> tuple[EvalCase, ...]:
-    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict) or not isinstance(raw.get("cases"), list) or not raw["cases"]:
-        raise ValueError(f"{path} must contain a non-empty top-level 'cases' list")
-    cases: list[EvalCase] = []
-    for index, entry in enumerate(raw["cases"]):
-        prefix = f"cases[{index}]"
-        item = as_map(entry)
-        if not item:
-            raise TypeError(f"{prefix} must be a mapping")
-        if unknown := set(item) - _ALLOWED_CASE_KEYS:
-            raise ValueError(f"{prefix} has unknown keys: {sorted(unknown)}")
-        case_id = item.get("id")
-        prompt = item.get("prompt")
-        if not isinstance(case_id, str) or not isinstance(prompt, str):
-            raise TypeError(f"{prefix}: 'id' and 'prompt' must be strings")
-        thinking = item.get("thinking", False)
-        if not isinstance(thinking, bool):
-            raise TypeError(f"{prefix}.thinking must be a bool")
-        raw_followup_tone = item.get("followup_tone")
-        followup_tone = (
-            parse_literal(raw_followup_tone, _TONES, f"{prefix}.followup_tone")
-            if raw_followup_tone is not None
-            else None
-        )
-        cases.append(
-            EvalCase(
-                case_id=case_id,
-                group=parse_literal(item.get("group"), _EVAL_GROUPS, f"{prefix}.group"),
-                prompt=prompt,
-                tone=parse_literal(item.get("tone", "neutral"), _TONES, f"{prefix}.tone"),
-                expected_tool=_optional_str(item, "expected_tool", prefix),
-                thinking=thinking,
-                synthetic_tool_result=_optional_str(item, "synthetic_tool_result", prefix),
-                followup_prompt=_optional_str(item, "followup_prompt", prefix),
-                followup_expected_tool=_optional_str(item, "followup_expected_tool", prefix),
-                followup_expected_arg=_optional_str(item, "followup_expected_arg", prefix),
-                followup_tone=followup_tone,
-            )
-        )
-    return tuple(cases)
-
-
-def _canonical_call_signature(call: ToolCall) -> tuple[str, str]:
-    defaults = tool_default_args(call.name)
-    try:
-        parsed = json.loads(call.arguments)
-    except json.JSONDecodeError:
-        return (call.name, call.arguments.strip())
-    if isinstance(parsed, dict):
-        stripped = {k: v for k, v in parsed.items() if k not in defaults or defaults[k] != v}
-        return (call.name, json.dumps(stripped, sort_keys=True))
-    return (call.name, json.dumps(parsed, sort_keys=True))
+def _turn_error(
+    result: StreamResult,
+    expected_tool: str | None,
+    expected_args: Mapping[str, ExpectedArgValue] = EMPTY_ARGS,
+    expected_duration_seconds: int | None = None,
+) -> str | None:
+    if expected_tool is None:
+        if result.tool_calls:
+            return f"got={result.tool_calls[0].name}"
+        if not result.content.strip():
+            return "empty reply"
+        return None
+    if not result.tool_calls:
+        return "got=text"
+    if len(result.tool_calls) != 1:
+        return f"multi_calls={len(result.tool_calls)}"
+    call = result.tool_calls[0]
+    if call.name != expected_tool:
+        return f"got={call.name}"
+    return check_tool_args(call.name, call.arguments, expected_args, expected_duration_seconds)
 
 
 def _merge_tool_call_deltas(
@@ -252,9 +203,10 @@ class LlamaRunner:
     url: str
     cfg: AppConfig
     prompts: PromptsConfig
+    location_keys: tuple[str, ...] = ()
 
-    def base_messages(self, tone: Tone, suffix: str = "") -> list[JsonMap]:
-        system_text = build_system_prompt(self.prompts, tone, suffix=suffix)
+    def base_messages(self, tone: Tone) -> list[JsonMap]:
+        system_text = build_system_prompt(self.prompts, tone, location_keys=self.location_keys)
         messages: list[JsonMap] = [{"role": "system", "content": system_text}]
         if tone == "sassy":
             for example in self.prompts.sassy_few_shot:
@@ -262,10 +214,17 @@ class LlamaRunner:
                 messages.append({"role": "assistant", "content": example.assistant})
         return messages
 
-    def _build_payload(self, messages: list[JsonMap], temp: float, *, thinking: bool) -> JsonMap:
+    def _build_payload(
+        self,
+        messages: list[JsonMap],
+        temp: float,
+        *,
+        thinking: bool,
+        tools: tuple[JsonMap, ...] = TOOLS,
+    ) -> JsonMap:
         llm = self.cfg.llm
         return {
-            "model": llm.model_name, "messages": messages, "tools": list(TOOLS),
+            "model": llm.model_name, "messages": messages, "tools": list(tools),
             "temperature": temp, "top_k": llm.top_k, "repeat_penalty": llm.repeat_penalty,
             "max_tokens": llm.tier3_max_tokens if thinking else llm.tier2_max_tokens,
             "stream": True, "cache_prompt": True,
@@ -273,13 +232,22 @@ class LlamaRunner:
             "thinking_budget_tokens": llm.tier3_thinking_budget if thinking else 0,
         }
 
-    def stream(self, messages: list[JsonMap], temp: float, *, thinking: bool) -> StreamResult:
-        payload = self._build_payload(messages, temp, thinking=thinking)
+    def stream(
+        self,
+        messages: list[JsonMap],
+        temp: float,
+        *,
+        thinking: bool,
+        tools: tuple[JsonMap, ...] = TOOLS,
+    ) -> StreamResult:
+        payload = self._build_payload(messages, temp, thinking=thinking, tools=tools)
         start = time.perf_counter()
         state = _LlamaStreamState(content_parts=[], reasoning_parts=[], tool_builders={})
         watchdog_tripped = False
 
         with self.client.stream("POST", f"{self.url}/v1/chat/completions", json=payload) as resp:
+            if resp.is_error:
+                resp.read()
             resp.raise_for_status()
             for chunk in iter_sse_json(resp, stop_token="[DONE]"):
                 _consume_llama_chunk(state, chunk)
@@ -330,19 +298,25 @@ class LlamaRunner:
     def _run_error_recovery(
         self, case: EvalCase, messages: list[JsonMap], first: StreamResult
     ) -> CaseOutcome:
-        called1 = first.tool_calls[0].name if first.tool_calls else None
-        if called1 != case.expected_tool or not first.tool_calls:
+        if (
+            t1_err := _turn_error(
+                first, case.expected_tool, case.expected_args, case.expected_duration_seconds
+            )
+        ) is not None:
             return CaseOutcome(
-                case_id=case.case_id, group=case.group, passed=False, detail=f"t1={called1}",
+                case_id=case.case_id, group=case.group, passed=False, detail=f"t1 {t1_err}",
                 ttft_ms=first.ttft_ms, elapsed_ms=first.elapsed_ms,
                 leaked_think=first.leaked_think, reasoning_chars=0,
-                preview=clip_preview(first.content or f"tool:{called1}"),
+                preview=_result_preview(first),
             )
         first_call = first.tool_calls[0]
         second = self._reply_after_tool(messages, first_call, case.synthetic_tool_result or "")
         leaked = first.leaked_think or second.leaked_think
-        sig1 = _canonical_call_signature(first_call)
-        repeated = any(_canonical_call_signature(call) == sig1 for call in second.tool_calls)
+        sig1 = canonical_call_signature(first_call.name, first_call.arguments)
+        repeated = any(
+            canonical_call_signature(call.name, call.arguments) == sig1
+            for call in second.tool_calls
+        )
         has_output = bool(second.content.strip()) or bool(second.tool_calls)
         passed = not repeated and has_output and not leaked
         detail = (
@@ -351,14 +325,10 @@ class LlamaRunner:
             else "empty reply" if not has_output
             else "recovered"
         )
-        preview_raw = (
-            second.content if second.content.strip()
-            else (f"tool:{second.tool_calls[0].name}" if second.tool_calls else "")
-        )
         return CaseOutcome(
             case_id=case.case_id, group=case.group, passed=passed, detail=detail,
             ttft_ms=first.ttft_ms, elapsed_ms=first.elapsed_ms + second.elapsed_ms,
-            leaked_think=leaked, reasoning_chars=0, preview=clip_preview(preview_raw),
+            leaked_think=leaked, reasoning_chars=0, preview=_result_preview(second),
         )
 
     def _run_followup(
@@ -369,13 +339,19 @@ class LlamaRunner:
         first: StreamResult,
         temp: float,
     ) -> CaseOutcome:
-        called1 = first.tool_calls[0].name if first.tool_calls else None
-        turn1_ok = (called1 == case.expected_tool) and (
-            case.expected_tool is not None or bool(first.content.strip())
-        )
+        if (
+            t1_err := _turn_error(
+                first, case.expected_tool, case.expected_args, case.expected_duration_seconds
+            )
+        ) is not None:
+            return CaseOutcome(
+                case_id=case.case_id, group=case.group, passed=False, detail=f"t1 {t1_err}",
+                ttft_ms=first.ttft_ms, elapsed_ms=first.elapsed_ms,
+                leaked_think=first.leaked_think, reasoning_chars=0,
+                preview=_result_preview(first),
+            )
         elapsed_ms = first.elapsed_ms
         leaked = first.leaked_think
-        synth_ok = True
 
         if first.tool_calls and case.synthetic_tool_result is not None:
             synth = self._reply_after_tool(
@@ -383,9 +359,13 @@ class LlamaRunner:
             )
             elapsed_ms += synth.elapsed_ms
             leaked = leaked or synth.leaked_think
-            synth_ok = (
-                not synth.tool_calls and bool(synth.content.strip()) and not synth.leaked_think
-            )
+            if (synth_err := _turn_error(synth, expected_tool=None)) is not None:
+                return CaseOutcome(
+                    case_id=case.case_id, group=case.group, passed=False,
+                    detail=f"t1 synth {synth_err}", ttft_ms=first.ttft_ms,
+                    elapsed_ms=elapsed_ms, leaked_think=leaked, reasoning_chars=0,
+                    preview=_result_preview(synth),
+                )
             messages.append({"role": "assistant", "content": synth.content})
         else:
             messages.append({"role": "assistant", "content": first.content})
@@ -398,29 +378,18 @@ class LlamaRunner:
         second = self.stream(messages, temp, thinking=False)
         elapsed_ms += second.elapsed_ms
         leaked = leaked or second.leaked_think
-        called2 = second.tool_calls[0].name if second.tool_calls else None
-        turn2_ok = (called2 == case.followup_expected_tool) and (
-            case.followup_expected_tool is not None or bool(second.content.strip())
+        t2_err = _turn_error(second, case.followup_expected_tool, case.followup_expected_args)
+
+        passed = t2_err is None and not leaked
+        detail = (
+            f"t2 {t2_err}" if t2_err is not None
+            else "think leak" if leaked
+            else f"t1={case.expected_tool} t2={case.followup_expected_tool}"
         )
-        arg_ok = case.followup_expected_arg is None or (
-            bool(second.tool_calls)
-            and case.followup_expected_arg.lower() in second.tool_calls[0].arguments.lower()
-        )
-        passed = turn1_ok and synth_ok and turn2_ok and arg_ok and not leaked
-        if not turn1_ok or not turn2_ok:
-            detail = f"t1={called1} t2={called2}"
-        elif not synth_ok:
-            detail = "bad t1 synth"
-        elif not arg_ok:
-            detail = f"t2 arg!={case.followup_expected_arg}"
-        elif leaked:
-            detail = "think leak"
-        else:
-            detail = f"t1={called1} t2={called2}"
         return CaseOutcome(
             case_id=case.case_id, group=case.group, passed=passed, detail=detail,
             ttft_ms=first.ttft_ms, elapsed_ms=elapsed_ms, leaked_think=leaked,
-            reasoning_chars=0, preview=clip_preview(second.content or f"tool:{called2}"),
+            reasoning_chars=0, preview=_result_preview(second),
         )
 
     def run_case(self, case: EvalCase, temp: float) -> CaseOutcome:
@@ -432,44 +401,58 @@ class LlamaRunner:
         if case.followup_prompt is not None:
             return self._run_followup(case, case.followup_prompt, messages, first, temp)
 
-        called1 = first.tool_calls[0].name if first.tool_calls else None
         reasoning_chars = len(first.reasoning)
+        turn_err = _turn_error(
+            first, case.expected_tool, case.expected_args, case.expected_duration_seconds
+        )
         if case.thinking:
             passed = (
-                not first.watchdog_tripped and bool(first.reasoning.strip())
-                and bool(first.content.strip()) and called1 == case.expected_tool
-                and not first.leaked_think
+                not first.watchdog_tripped and not first.leaked_think
+                and bool(first.reasoning.strip()) and turn_err is None
             )
             detail = (
                 "watchdog" if first.watchdog_tripped
                 else "think leak" if first.leaked_think
                 else "no reasoning" if not first.reasoning.strip()
-                else "empty reply" if not first.content.strip()
+                else turn_err if turn_err is not None
                 else f"reason={reasoning_chars}ch"
             )
         else:
-            passed = (called1 == case.expected_tool) and not first.leaked_think
-            if case.expected_tool is None:
-                passed = passed and bool(first.content.strip())
-            detail = f"got={called1 or 'text'}"
+            passed = turn_err is None and not first.leaked_think
+            detail = (
+                turn_err if turn_err is not None
+                else "think leak" if first.leaked_think
+                else f"got={case.expected_tool or 'text'}"
+            )
         return CaseOutcome(
             case_id=case.case_id, group=case.group, passed=passed, detail=detail,
             ttft_ms=first.ttft_ms, elapsed_ms=first.elapsed_ms, leaked_think=first.leaked_think,
-            reasoning_chars=reasoning_chars,
-            preview=clip_preview(first.content or f"tool:{called1}"),
+            reasoning_chars=reasoning_chars, preview=_result_preview(first),
         )
 
     def run_kv_check(self, temp: float) -> KvCheck:
-        # Unique tag ensures a cold Turn 1 prefix so Turn 2 measures a real KV cache hit
-        messages = self.base_messages("neutral", suffix=f"Bench tag: {time.monotonic_ns()}.")
+        # Prepend nonce at token prefix 0 (both tool block and system prompt) so Turn 1 is cold
+        nonce = f"[kv:{time.monotonic_ns()}] "
+        messages = self.base_messages("neutral")
+        messages[0] = {"role": "system", "content": f"{nonce}{messages[0]['content']}"}
+        fn0 = as_map(TOOLS[0].get("function"))
+        busted_tool0: JsonMap = {
+            **TOOLS[0],
+            "function": {**fn0, "description": f"{nonce}{fn0.get('description', '')}"},
+        }
+        kv_tools: tuple[JsonMap, ...] = (busted_tool0, *TOOLS[1:])
+
         messages.append({"role": "user", "content": "What is the capital of Canada?"})
-        turn1 = self.stream(messages, temp, thinking=False)
+        turn1 = self.stream(messages, temp, thinking=False, tools=kv_tools)
         messages.append({"role": "assistant", "content": turn1.content or "Ottawa."})
         messages.append({"role": "user", "content": "How far is it from Montreal?"})
-        turn2 = self.stream(messages, temp, thinking=False)
+        turn2 = self.stream(messages, temp, thinking=False, tools=kv_tools)
 
         if turn2.cache_n is not None and turn2.prompt_n is not None and turn1.prompt_n is not None:
-            cache_hit = turn2.cache_n > turn2.prompt_n and turn2.prompt_n < turn1.prompt_n
+            cache_hit = (
+                turn2.cache_n >= (turn1.cache_n or 0) + turn1.prompt_n - 16
+                and turn2.cache_n > turn2.prompt_n
+            )
         else:
             cache_hit = (
                 turn1.prompt_ms is not None and turn2.prompt_ms is not None
@@ -551,7 +534,7 @@ def _print_report(runs: list[TempRun], hw: HardwareStats) -> None:
             mark = "PASS" if outcome.passed else "FAIL"
             print(
                 f"  [{mark}] {outcome.case_id:<24} "
-                f"{outcome.detail:<18} {outcome.ttft_ms:5.0f}ms  {outcome.preview}"
+                f"{outcome.detail:<26} {outcome.ttft_ms:5.0f}ms  {outcome.preview}"
             )
 
 
@@ -577,10 +560,13 @@ def main() -> None:
     cfg = load_config()
     prompts = load_prompts()
     args = _parse_args(cfg)
-    cases = _load_cases(args.eval_file)
+    cases = load_eval_cases(args.eval_file)
     timeout = httpx.Timeout(cfg.llm.read_timeout_s, connect=cfg.llm.connect_timeout_s)
+    location_keys = saved_location_keys(cfg.addresses)
     with httpx.Client(timeout=timeout) as client:
-        runner = LlamaRunner(client=client, url=args.url, cfg=cfg, prompts=prompts)
+        runner = LlamaRunner(
+            client=client, url=args.url, cfg=cfg, prompts=prompts, location_keys=location_keys
+        )
         runs = [
             TempRun(
                 temperature=temp,
