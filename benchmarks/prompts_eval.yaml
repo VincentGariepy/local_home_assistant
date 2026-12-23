@@ -1,0 +1,62 @@
+cases:
+  # Direct tool calls (all 7 flat tools from implementation_plan.md §4.3)
+  - {id: tool_weather, group: direct_tool, prompt: "How is the weather outside right now?", expected_tool: get_weather}
+  - {id: tool_route, group: direct_tool, prompt: "How long to drive to Chantal's place right now?", expected_tool: get_route}
+  - {id: tool_search, group: direct_tool, prompt: "Who won the Stanley Cup last year?", expected_tool: web_search}
+  - {id: tool_timer_add, group: direct_tool, prompt: "Set a ten minute pasta timer.", expected_tool: add_timer}
+  - {id: tool_timer_list, group: direct_tool, prompt: "What timers do I have running?", expected_tool: list_timers}
+  - {id: tool_timer_delete, group: direct_tool, prompt: "Cancel my pasta timer.", expected_tool: delete_timer}
+  - {id: tool_calculate, group: direct_tool, prompt: "What is an 18 percent tip on 73 dollars and 40 cents?", expected_tool: calculate}
+
+  # Tool abstention (must not invoke any tool)
+  - {id: abstain_banter, group: abstention, prompt: "Hey, how is your day going?", expected_tool: null}
+  - {id: abstain_traffic_joke, group: abstention, prompt: "Tell me a joke about traffic.", expected_tool: null}
+  - {id: abstain_mars_weather, group: abstention, prompt: "What is the weather on Mars?", expected_tool: null}
+  - {id: abstain_general, group: abstention, prompt: "Why is the sky blue?", expected_tool: null}
+
+  # Multi-turn follow-ups (forecast continuation & cross-tool pronoun resolution)
+  - id: multi_turn_weather
+    group: multi_turn
+    prompt: "How is the weather today?"
+    expected_tool: get_weather
+    synthetic_tool_result: "Montreal current: 4C cloudy, feels like 1C, wind 15 km/h."
+    followup_prompt: "What about tomorrow?"
+    followup_expected_tool: get_weather
+    followup_expected_arg: "forecast"
+
+  - id: multi_turn_pronoun_route
+    group: multi_turn
+    prompt: "How is the weather in Quebec City right now?"
+    expected_tool: get_weather
+    synthetic_tool_result: "Quebec City current: -3C light snow, wind 20 km/h."
+    followup_prompt: "How long would it take to drive there right now?"
+    followup_expected_tool: get_route
+    followup_expected_arg: "quebec"
+
+  # Tool-error recovery (must not repeat identical broken call)
+  - id: error_recovery_route
+    group: error_recovery
+    prompt: "How long to drive to the old arena on Saint-Laurent?"
+    expected_tool: get_route
+    synthetic_tool_result: >-
+      Error: could not geocode destination 'old arena on Saint-Laurent'.
+      Ask the user to clarify the street address.
+
+  # Tone checks (neutral, sassy, and mid-session neutral -> sassy switch)
+  - {id: tone_neutral, group: tone, tone: neutral, prompt: "Give me a quick dinner idea with chicken and rice.", expected_tool: null}
+  - {id: tone_sassy, group: tone, tone: sassy, prompt: "Do I really have to do the dishes tonight?", expected_tool: null}
+  - id: tone_switch
+    group: tone
+    tone: neutral
+    prompt: "What is the capital of Canada?"
+    expected_tool: null
+    followup_tone: sassy
+    followup_prompt: "And why is it always so cold there?"
+    followup_expected_tool: null
+
+  # Tier 3 thinking (multi-step reasoning with thinking_budget_tokens=300)
+  - id: tier3_jugs
+    group: tier3_thinking
+    prompt: "If I have a 3-liter jug and a 5-liter jug, how do I measure exactly 4 liters?"
+    expected_tool: null
+    thinking: true
