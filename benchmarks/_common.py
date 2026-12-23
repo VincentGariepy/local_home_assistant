@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Mapping
 from datetime import date
+from pathlib import Path
 
 import httpx
 
@@ -190,3 +191,25 @@ def iter_sse_json(response: httpx.Response, *, stop_token: str | None = None) ->
         if stop_token is not None and body == stop_token:
             break
         yield as_map(json.loads(body))
+
+
+def read_memory_mb(pid: int | None = None) -> tuple[float, float]:
+    status_path = Path(f"/proc/{'self' if pid is None else pid}/status")
+    try:
+        text = status_path.read_text(encoding="utf-8")
+    except OSError:
+        return (0.0, 0.0)
+    vals = {
+        parts[0]: float(parts[1]) / 1024.0
+        for line in text.splitlines()
+        if len(parts := line.split()) >= 2 and parts[0] in ("VmRSS:", "RssAnon:")
+    }
+    return (vals.get("VmRSS:", 0.0), vals.get("RssAnon:", 0.0))
+
+
+def read_soc_temp_c() -> float | None:
+    try:
+        raw = Path("/sys/class/thermal/thermal_zone0/temp").read_text(encoding="utf-8").strip()
+        return int(raw) / 1000.0
+    except (OSError, ValueError):
+        return None

@@ -24,6 +24,8 @@ from benchmarks._common import (
     build_system_prompt,
     clip_preview,
     iter_sse_json,
+    read_memory_mb,
+    read_soc_temp_c,
     saved_location_keys,
 )
 from benchmarks._eval import (
@@ -475,19 +477,10 @@ def _read_hw(server_pid: int | None) -> HardwareStats:
             pid = None
     rss_mb: float | None = None
     if pid is not None:
-        try:
-            lines = Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines()
-            rss_line = next((line for line in lines if line.startswith("VmRSS:")), "")
-            if rss_line:
-                rss_mb = round(int(rss_line.split()[1]) / 1024.0, 1)
-        except OSError:
-            rss_mb = None
-    soc_temp_c: float | None = None
-    try:
-        raw = Path("/sys/class/thermal/thermal_zone0/temp").read_text(encoding="utf-8").strip()
-        soc_temp_c = round(int(raw) / 1000.0, 1)
-    except OSError:
-        soc_temp_c = None
+        vm_rss, _ = read_memory_mb(pid)
+        rss_mb = round(vm_rss, 1) if vm_rss > 0 else None
+    temp = read_soc_temp_c()
+    soc_temp_c = round(temp, 1) if temp is not None else None
     return HardwareStats(server_pid=pid, rss_mb=rss_mb, soc_temp_c=soc_temp_c)
 
 

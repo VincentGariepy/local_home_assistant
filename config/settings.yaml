@@ -42,8 +42,8 @@ llm:
   repeat_penalty: 1.1
   tier2_max_tokens: 250
   tier3_max_tokens: 600
-  tier3_thinking_budget: 300
-  tier3_watchdog_seconds: 10.0
+  tier3_thinking_budget: 120
+  tier3_watchdog_seconds: 18.0
   connect_timeout_s: 3.0
   read_timeout_s: 30.0
 
