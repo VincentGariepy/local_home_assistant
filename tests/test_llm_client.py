@@ -1,0 +1,434 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator, Sequence
+
+import httpx
+import pytest
+
+from core.config import GeminiConfig, LLMConfig
+from core.llm_client import (
+    ContextOverflowError,
+    GeminiClient,
+    LLMUnavailableError,
+    LocalLlamaClient,
+    _ThinkTagStripper,
+)
+from tools.registry import JsonMap
+
+
+def _llm_cfg() -> LLMConfig:
+    return LLMConfig(
+        base_url="http://127.0.0.1:8080",
+        model_name="LFM3-1.7B",
+        context_limit=4096,
+        turn1_temperature=0.2,
+        post_tool_temperature=0.65,
+        top_k=50,
+        repeat_penalty=1.1,
+        tier2_max_tokens=250,
+        tier3_max_tokens=600,
+        tier3_thinking_budget=120,
+        tier3_watchdog_seconds=18.0,
+        connect_timeout_s=2.0,
+        read_timeout_s=10.0,
+    )
+
+
+def _gemini_cfg(*, model_name: str = "gemini-helium", ttft_timeout_s: float = 5.0) -> GeminiConfig:
+    return GeminiConfig(
+        model_name=model_name,
+        thinking_level="LOW",
+        max_output_tokens=1536,
+        temperature=0.5,
+        connect_timeout_s=2.0,
+        ttft_timeout_s=ttft_timeout_s,
+        read_timeout_s=10.0,
+    )
+
+
+def _sse_bytes(events: Sequence[JsonMap | str]) -> bytes:
+    return "".join(
+        f"data: {ev if isinstance(ev, str) else json.dumps(ev)}\n\n" for ev in events
+    ).encode("utf-8")
+
+
+def _delta(body: JsonMap) -> JsonMap:
+    return {"choices": [{"delta": body}]}
+
+
+def _gem_chunk(parts: list[JsonMap], *, usage: JsonMap | None = None) -> JsonMap:
+    chunk: JsonMap = {"candidates": [{"content": {"parts": parts}}]}
+    if usage is not None:
+        chunk["usageMetadata"] = usage
+    return chunk
+
+
+class _StagedByteStream(httpx.AsyncByteStream):
+    def __init__(self, stages: Sequence[tuple[float, bytes]]) -> None:
+        self._stages = stages
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for delay_s, chunk in self._stages:
+            if delay_s > 0:
+                await asyncio.sleep(delay_s)
+            yield chunk
+
+
+def test_think_tag_stripper_split_tags_unclosed_and_unicode_indices() -> None:
+    stripper = _ThinkTagStripper()
+    chunks = ("<thi", "nk>hidden", "</th", "ink>Hello ", "2 < 3 and <t", "est")
+    assert "".join(stripper.feed(c) for c in chunks) + stripper.flush() == "Hello 2 < 3 and <test"
+
+    unicode_out = stripper.feed("İstanbul <THINK>secret</THINK>İzmir") + stripper.flush()
+    assert unicode_out == "İstanbul İzmir"
+
+    assert stripper.feed("Before<think>unclosed") == "Before"
+    assert stripper.flush() == ""
+    assert stripper.feed("After reset") + stripper.flush() == "After reset"
+
+
+async def test_local_stream_chat_payload_tokens_and_usage() -> None:
+    captured: list[JsonMap] = []
+    events: list[JsonMap | str] = [
+        {"error": None, "choices": [{"delta": {"content": "Hello "}}]},
+        _delta({"content": "world."}),
+        {
+            "choices": [],
+            "usage": {
+                "prompt_tokens": 42,
+                "completion_tokens": 9,
+                "completion_tokens_details": {"reasoning_tokens": 3},
+            },
+        },
+        "[DONE]",
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url == httpx.URL("http://127.0.0.1:8080/v1/chat/completions")
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, content=_sse_bytes(events))
+
+    ticks = iter([10.0, 10.1, 10.3])
+    tokens: list[str] = []
+
+    async def on_token(tok: str) -> None:
+        tokens.append(tok)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = LocalLlamaClient(http, _llm_cfg(), clock=lambda: next(ticks))
+        resp = await client.stream_chat(
+            [{"role": "user", "content": "Hi"}],
+            [{"type": "function", "function": {"name": "ping"}}],
+            temperature=0.2,
+            max_tokens=250,
+            thinking=False,
+            thinking_budget=120,
+            on_token=on_token,
+        )
+
+    assert tokens == ["Hello ", "world."]
+    assert resp.text == "Hello world."
+    assert resp.prompt_tokens == 42
+    assert resp.completion_tokens == 9
+    assert resp.thinking_tokens == 3
+    assert resp.ttft_ms == pytest.approx(100.0)
+    assert resp.elapsed_ms == pytest.approx(300.0)
+    assert captured[0]["cache_prompt"] is True
+    assert captured[0]["stream_options"] == {"include_usage": True}
+    assert captured[0]["chat_template_kwargs"] == {"enable_thinking": False}
+    assert captured[0]["thinking_budget_tokens"] == 0
+
+
+async def test_local_cumulative_tools_timings_cache_sum_and_reasoning_fallback() -> None:
+    tc1: JsonMap = {"index": 0, "id": "tc_1", "function": {"name": "get_", "arguments": '{"loc'}}
+    tc2: JsonMap = {"index": 0, "function": {"name": "get_weather", "arguments": 'ation":"home"}'}}
+    events: list[JsonMap | str] = [
+        _delta({"reasoning_content": "step1"}),
+        _delta({"reasoning_content": "step2"}),
+        _delta({"content": "<thi"}),
+        _delta({"content": "nk>plan</th"}),
+        _delta({"content": "ink>"}),
+        _delta({"tool_calls": [tc1]}),
+        _delta({"tool_calls": [tc2]}),
+        {"choices": [], "timings": {"cache_n": 100, "prompt_n": 27, "predicted_n": 14}},
+        "[DONE]",
+    ]
+
+    emitted: list[str] = []
+    transport = httpx.MockTransport(lambda _r: httpx.Response(200, content=_sse_bytes(events)))
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = LocalLlamaClient(http, _llm_cfg())
+        resp = await client.stream_chat(
+            [{"role": "user", "content": "Weather?"}],
+            [],
+            temperature=0.2,
+            max_tokens=250,
+            on_token=emitted.append,
+        )
+
+    assert emitted == []
+    assert resp.text == ""
+    assert len(resp.tool_calls) == 1
+    assert resp.tool_calls[0].call_id == "tc_1"
+    assert resp.tool_calls[0].name == "get_weather"
+    assert resp.tool_calls[0].arguments == '{"location":"home"}'
+    assert resp.prompt_tokens == 127
+    assert resp.completion_tokens == 14
+    assert resp.thinking_tokens == 2
+
+
+async def test_local_watchdog_fake_clock_and_zero_sse_stall() -> None:
+    events: list[JsonMap | str] = [
+        _delta({"reasoning_content": "step 1"}),
+        _delta({"reasoning_content": "step 2"}),
+        _delta({"content": "Too late"}),
+        "[DONE]",
+    ]
+    ticks = iter([0.0, 5.0, 20.0, 20.1])
+    emitted: list[str] = []
+    transport = httpx.MockTransport(lambda _r: httpx.Response(200, content=_sse_bytes(events)))
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = LocalLlamaClient(http, _llm_cfg(), clock=lambda: next(ticks))
+        resp = await client.stream_chat(
+            [{"role": "user", "content": "Think"}],
+            [],
+            temperature=0.2,
+            max_tokens=600,
+            thinking=True,
+            thinking_budget=120,
+            watchdog_seconds=18.0,
+            on_token=emitted.append,
+        )
+    assert resp.watchdog_tripped is True
+    assert resp.text == ""
+    assert emitted == []
+
+    stall_stream = _StagedByteStream([(0.25, _sse_bytes([_delta({"content": "late"}), "[DONE]"]))])
+    stall_transport = httpx.MockTransport(lambda _r: httpx.Response(200, stream=stall_stream))
+    async with httpx.AsyncClient(transport=stall_transport) as http:
+        client = LocalLlamaClient(http, _llm_cfg())
+        stalled = await client.stream_chat(
+            [{"role": "user", "content": "Stall"}],
+            [],
+            temperature=0.2,
+            max_tokens=600,
+            thinking=True,
+            watchdog_seconds=0.05,
+        )
+    assert stalled.watchdog_tripped is True
+    assert stalled.text == ""
+
+
+async def test_local_tokenize_overflow_marker_and_sse_error() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/tokenize":
+            body = json.loads(request.content.decode("utf-8"))
+            if body["content"] == "bad":
+                return httpx.Response(500, text="server error")
+            return httpx.Response(200, json={"tokens": [1, 2, 3, 4]})
+        msg = json.loads(request.content.decode("utf-8"))["messages"][0]["content"]
+        if msg == "overflow":
+            return httpx.Response(400, json={"error": {"type": "exceed_context_size_error"}})
+        if msg == "sse_err":
+            err_evt: JsonMap = {"error": {"code": 503, "message": "slot busy"}}
+            return httpx.Response(200, content=_sse_bytes([err_evt]))
+        if msg == "timeout":
+            raise httpx.ReadTimeout("timed out")
+        return httpx.Response(503, text="busy")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = LocalLlamaClient(http, _llm_cfg())
+        assert await client.tokenize("hello") == 4
+        with pytest.raises(LLMUnavailableError):
+            await client.tokenize("bad")
+        with pytest.raises(ContextOverflowError):
+            await client.stream_chat(
+                [{"role": "user", "content": "overflow"}], [], temperature=0.2, max_tokens=100
+            )
+        with pytest.raises(LLMUnavailableError):
+            await client.stream_chat(
+                [{"role": "user", "content": "sse_err"}], [], temperature=0.2, max_tokens=100
+            )
+        with pytest.raises(LLMUnavailableError):
+            await client.stream_chat(
+                [{"role": "user", "content": "timeout"}], [], temperature=0.2, max_tokens=100
+            )
+
+
+async def test_gemini_key_precedence_is_configured_and_thought_filtering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GOOGLE_AI_KEY", "   ")
+    monkeypatch.setenv("GEMINI_API_KEY", "from-gemini-env")
+    monkeypatch.setenv("GOOGLE_API_KEY", "from-google-env")
+
+    captured_req: list[httpx.Request] = []
+    captured_body: list[JsonMap] = []
+    events = [
+        _gem_chunk(
+            [
+                {"text": ""},
+                {"text": "internal thought", "thought": True},
+                {"text": "Ottawa ", "thoughtSignature": "sig-a"},
+            ]
+        ),
+        _gem_chunk(
+            [{"text": "is the capital."}],
+            usage={"promptTokenCount": 55, "candidatesTokenCount": 12, "thoughtsTokenCount": 19},
+        ),
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_req.append(request)
+        captured_body.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, content=_sse_bytes(events))
+
+    tokens: list[str] = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = GeminiClient(http, _gemini_cfg())
+        assert client.is_configured is True
+        resp = await client.stream_chat(
+            "Be concise.",
+            [{"role": "user", "parts": [{"text": "Capital?"}]}],
+            on_token=tokens.append,
+        )
+
+        monkeypatch.setenv("GOOGLE_AI_KEY", "  pi-primary-key  ")
+        primary = GeminiClient(http, _gemini_cfg())
+        await primary.stream_chat("Sys", [{"role": "user", "parts": [{"text": "Hi"}]}])
+
+    assert captured_req[0].headers["x-goog-api-key"] == "from-gemini-env"
+    assert captured_req[1].headers["x-goog-api-key"] == "pi-primary-key"
+    assert "from-gemini-env" not in str(captured_req[0].url)
+    assert captured_req[0].url.params["alt"] == "sse"
+    gen_cfg = captured_body[0]["generationConfig"]
+    assert isinstance(gen_cfg, dict)
+    assert gen_cfg["thinkingConfig"] == {"thinkingLevel": "LOW", "includeThoughts": False}
+    assert tokens == ["Ottawa ", "is the capital."]
+    assert resp.text == "Ottawa is the capital."
+    assert resp.prompt_tokens == 55
+    assert resp.completion_tokens == 12
+    assert resp.thinking_tokens == 19
+    assert len(resp.gemini_raw_parts) == 3
+    assert resp.gemini_raw_parts[1]["thoughtSignature"] == "sig-a"
+
+
+async def test_gemini_25_budget_and_thought_signature_function_call() -> None:
+    captured_body: list[JsonMap] = []
+    events = [
+        _gem_chunk(
+            [
+                {"text": "", "thoughtSignature": "sig-empty"},
+                {
+                    "functionCall": {"name": "add_timer", "args": {"name": "tea", "minutes": 5}},
+                    "thoughtSignature": "sig-call",
+                },
+            ]
+        )
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_body.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, content=_sse_bytes(events))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = GeminiClient(http, _gemini_cfg(model_name="gemini-2.5-flash"), api_key="key-25")
+        resp = await client.stream_chat(
+            "System",
+            [{"role": "user", "parts": [{"text": "Timer 5 min"}]}],
+            [{"name": "add_timer", "description": "Add timer"}],
+        )
+
+    gen_cfg = captured_body[0]["generationConfig"]
+    assert isinstance(gen_cfg, dict)
+    assert gen_cfg["thinkingConfig"] == {"thinkingBudget": 512, "includeThoughts": False}
+    assert "tools" in captured_body[0]
+    assert len(resp.tool_calls) == 1
+    assert resp.tool_calls[0].call_id == "gemini_0"
+    assert resp.tool_calls[0].name == "add_timer"
+    assert resp.tool_calls[0].arguments == {"name": "tea", "minutes": 5}
+    assert resp.gemini_raw_parts[0] == {"text": "", "thoughtSignature": "sig-empty"}
+    assert resp.gemini_raw_parts[1]["thoughtSignature"] == "sig-call"
+
+
+async def test_gemini_thought_frame_does_not_disarm_ttft_timeout() -> None:
+    stream = _StagedByteStream(
+        [
+            (0.0, _sse_bytes([_gem_chunk([{"text": "thinking...", "thought": True}])])),
+            (0.25, _sse_bytes([_gem_chunk([{"text": "too late"}])])),
+        ]
+    )
+    transport = httpx.MockTransport(lambda _r: httpx.Response(200, stream=stream))
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = GeminiClient(http, _gemini_cfg(ttft_timeout_s=0.05), api_key="k")
+        with pytest.raises(LLMUnavailableError):
+            await client.stream_chat("Sys", [{"role": "user", "parts": [{"text": "Hi"}]}])
+
+
+async def test_on_token_timeout_error_propagates_after_disarm() -> None:
+    def boom(_token: str) -> None:
+        raise TimeoutError("downstream callback timeout")
+
+    local_transport = httpx.MockTransport(
+        lambda _r: httpx.Response(200, content=_sse_bytes([_delta({"content": "Hi"}), "[DONE]"]))
+    )
+    async with httpx.AsyncClient(transport=local_transport) as http:
+        client = LocalLlamaClient(http, _llm_cfg())
+        with pytest.raises(TimeoutError, match="downstream callback timeout"):
+            await client.stream_chat(
+                [{"role": "user", "content": "Hi"}],
+                [],
+                temperature=0.2,
+                max_tokens=100,
+                thinking=True,
+                watchdog_seconds=5.0,
+                on_token=boom,
+            )
+
+    gem_transport = httpx.MockTransport(
+        lambda _r: httpx.Response(200, content=_sse_bytes([_gem_chunk([{"text": "Hi"}])]))
+    )
+    async with httpx.AsyncClient(transport=gem_transport) as http:
+        gem_client = GeminiClient(http, _gemini_cfg(ttft_timeout_s=5.0), api_key="k")
+        with pytest.raises(TimeoutError, match="downstream callback timeout"):
+            await gem_client.stream_chat(
+                "Sys", [{"role": "user", "parts": [{"text": "Hi"}]}], on_token=boom
+            )
+
+
+async def test_gemini_errors_missing_key_sse_error_redaction_and_overflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for env_key in ("GOOGLE_AI_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        monkeypatch.delenv(env_key, raising=False)
+    secret = "super-secret-gemini-key"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        prompt = json.loads(request.content.decode("utf-8"))["contents"][0]["parts"][0]["text"]
+        if prompt == "overflow":
+            return httpx.Response(400, text="The input token count exceeds the maximum")
+        if prompt == "sse_err":
+            return httpx.Response(
+                200, content=_sse_bytes([{"error": {"code": 500, "message": secret}}])
+            )
+        if prompt == "rate":
+            return httpx.Response(429, text=f"quota error for {secret}")
+        return httpx.Response(500, text=f"internal failure {secret}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        missing = GeminiClient(http, _gemini_cfg())
+        assert missing.is_configured is False
+        with pytest.raises(LLMUnavailableError):
+            await missing.stream_chat("Sys", [{"role": "user", "parts": [{"text": "hi"}]}])
+
+        client = GeminiClient(http, _gemini_cfg(), api_key=secret)
+        with pytest.raises(ContextOverflowError):
+            await client.stream_chat("Sys", [{"role": "user", "parts": [{"text": "overflow"}]}])
+        with pytest.raises(LLMUnavailableError) as sse_err:
+            await client.stream_chat("Sys", [{"role": "user", "parts": [{"text": "sse_err"}]}])
+        assert secret not in str(sse_err.value)
+        with pytest.raises(LLMUnavailableError) as rate_err:
+            await client.stream_chat("Sys", [{"role": "user", "parts": [{"text": "rate"}]}])
+        assert secret not in str(rate_err.value)
