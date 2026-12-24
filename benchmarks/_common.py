@@ -9,42 +9,25 @@ import httpx
 
 from core.config import AddressesSettingsConfig, PromptsConfig, Tone, load_addresses
 from tools.calc_tool import CALCULATE_TOOL_SCHEMA
+from tools.places_tools import GET_ROUTE_TOOL_SCHEMA
 from tools.registry import JsonMap as JsonMap
-from tools.registry import ToolParam, ToolSchema
+from tools.search_tool import WEB_SEARCH_TOOL_SCHEMA
 from tools.timer_tool import TIMER_TOOL_SCHEMAS
+from tools.weather_tools import GET_WEATHER_TOOL_SCHEMA
 
 DEFAULT_LOCATION_KEYS: tuple[str, ...] = (
     "home_address", "chantal_address", "olivia_address",
 )
 
-_WEB_TOOL_SCHEMAS: tuple[ToolSchema, ...] = (
-    ToolSchema(
-        name="get_weather",
-        description="Fetch current, hourly, or daily weather forecast for a location.",
-        params=(
-            ToolParam("kind", "string", default="current", enum=("current", "hourly", "daily")),
-            ToolParam("location", "string", default="home_address"),
-            ToolParam("days", "integer", default=3),
-        ),
-    ),
-    ToolSchema(
-        name="get_route",
-        description="Estimate driving time and distance with live traffic.",
-        params=(
-            ToolParam("destination", "string", required=True),
-            ToolParam("origin", "string", default="home_address"),
-        ),
-    ),
-    ToolSchema(
-        name="web_search",
-        description="Search the live web for recent facts, sports, or news.",
-        params=(ToolParam("query", "string", required=True),),
-    ),
-)
-
 TOOLS: tuple[JsonMap, ...] = tuple(
     schema.to_openai_schema()
-    for schema in (*TIMER_TOOL_SCHEMAS, *_WEB_TOOL_SCHEMAS, CALCULATE_TOOL_SCHEMA)
+    for schema in (
+        *TIMER_TOOL_SCHEMAS,
+        GET_WEATHER_TOOL_SCHEMA,
+        GET_ROUTE_TOOL_SCHEMA,
+        WEB_SEARCH_TOOL_SCHEMA,
+        CALCULATE_TOOL_SCHEMA,
+    )
 )
 
 
