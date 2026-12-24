@@ -11,6 +11,8 @@ from core.config import GeminiConfig, LLMConfig
 from core.llm_client import (
     ContextOverflowError,
     GeminiClient,
+    LLMError,
+    LLMErrorReason,
     LLMUnavailableError,
     LocalLlamaClient,
     _ThinkTagStripper,
@@ -77,9 +79,14 @@ class _StagedByteStream(httpx.AsyncByteStream):
 
 
 def test_think_tag_stripper_split_tags_unclosed_and_unicode_indices() -> None:
+    clean = _ThinkTagStripper()
+    assert clean.feed("Hello world") + clean.flush() == "Hello world"
+    assert clean.saw_think_tag is False
+
     stripper = _ThinkTagStripper()
     chunks = ("<thi", "nk>hidden", "</th", "ink>Hello ", "2 < 3 and <t", "est")
     assert "".join(stripper.feed(c) for c in chunks) + stripper.flush() == "Hello 2 < 3 and <test"
+    assert stripper.saw_think_tag is True
 
     unicode_out = stripper.feed("İstanbul <THINK>secret</THINK>İzmir") + stripper.flush()
     assert unicode_out == "İstanbul İzmir"
@@ -152,7 +159,10 @@ async def test_local_cumulative_tools_timings_cache_sum_and_reasoning_fallback()
         _delta({"content": "ink>"}),
         _delta({"tool_calls": [tc1]}),
         _delta({"tool_calls": [tc2]}),
-        {"choices": [], "timings": {"cache_n": 100, "prompt_n": 27, "predicted_n": 14}},
+        {
+            "choices": [],
+            "timings": {"cache_n": 100, "prompt_n": 27, "predicted_n": 14, "prompt_ms": 123.5},
+        },
         "[DONE]",
     ]
 
@@ -177,6 +187,11 @@ async def test_local_cumulative_tools_timings_cache_sum_and_reasoning_fallback()
     assert resp.prompt_tokens == 127
     assert resp.completion_tokens == 14
     assert resp.thinking_tokens == 2
+    assert resp.reasoning == "step1step2"
+    assert resp.prompt_ms == pytest.approx(123.5)
+    assert resp.prompt_n == 27
+    assert resp.cache_n == 100
+    assert resp.leaked_thoughts == 1
 
 
 async def test_local_watchdog_fake_clock_and_zero_sse_stall() -> None:
@@ -203,6 +218,8 @@ async def test_local_watchdog_fake_clock_and_zero_sse_stall() -> None:
         )
     assert resp.watchdog_tripped is True
     assert resp.text == ""
+    assert resp.reasoning == "step 1step 2"
+    assert resp.leaked_thoughts == 0
     assert emitted == []
 
     stall_stream = _StagedByteStream([(0.25, _sse_bytes([_delta({"content": "late"}), "[DONE]"]))])
@@ -311,6 +328,7 @@ async def test_gemini_key_precedence_is_configured_and_thought_filtering(
     assert resp.prompt_tokens == 55
     assert resp.completion_tokens == 12
     assert resp.thinking_tokens == 19
+    assert resp.leaked_thoughts == 1
     assert len(resp.gemini_raw_parts) == 3
     assert resp.gemini_raw_parts[1]["thoughtSignature"] == "sig-a"
 
@@ -396,6 +414,80 @@ async def test_on_token_timeout_error_propagates_after_disarm() -> None:
             await gem_client.stream_chat(
                 "Sys", [{"role": "user", "parts": [{"text": "Hi"}]}], on_token=boom
             )
+
+
+async def test_local_leaked_thoughts_branches_and_prompt_ms_guards() -> None:
+    cases: tuple[tuple[list[JsonMap | str], bool, int], ...] = (
+        ([_delta({"reasoning_content": "secret"}), _delta({"content": "ok"}), "[DONE]"], False, 1),
+        ([_delta({"content": "<think>secret</think>ok"}), "[DONE]"], True, 1),
+        ([_delta({"content": "stray</think>ok"}), "[DONE]"], False, 1),
+        (
+            [
+                _delta({"content": "ok"}),
+                {"choices": [], "timings": {"prompt_ms": -5.0}},
+                "[DONE]",
+            ],
+            False,
+            0,
+        ),
+        (
+            [
+                _delta({"content": "ok"}),
+                {"choices": [], "timings": {"prompt_ms": float("nan")}},
+                "[DONE]",
+            ],
+            False,
+            0,
+        ),
+        (
+            [
+                _delta({"content": "ok"}),
+                {"choices": [], "timings": {"prompt_ms": 10**400}},
+                "[DONE]",
+            ],
+            False,
+            0,
+        ),
+    )
+    for events, thinking, expected_leaks in cases:
+        transport = httpx.MockTransport(
+            lambda _r, ev=events: httpx.Response(200, content=_sse_bytes(ev))
+        )
+        async with httpx.AsyncClient(transport=transport) as http:
+            resp = await LocalLlamaClient(http, _llm_cfg()).stream_chat(
+                [{"role": "user", "content": "Hi"}],
+                [],
+                temperature=0.2,
+                max_tokens=100,
+                thinking=thinking,
+            )
+        assert resp.leaked_thoughts == expected_leaks
+        assert resp.prompt_ms is None
+
+
+async def test_gemini_http_error_status_code_and_safe_reason() -> None:
+    secret = "raw-secret-token"
+    cases: tuple[tuple[str, int, str, LLMErrorReason | None], ...] = (
+        ("bad_key", 400, f"API_KEY_INVALID for {secret}", "invalid_api_key"),
+        ("bad_think", 400, f"Invalid thinkingLevel for {secret}", "thinking_config"),
+        ("bad_sig", 400, f"Missing thought_signature for {secret}", "thought_signature"),
+        ("other", 400, f"Malformed schema {secret}", None),
+    )
+    by_prompt = {prompt: (status, body) for prompt, status, body, _ in cases}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        prompt = json.loads(request.content.decode("utf-8"))["contents"][0]["parts"][0]["text"]
+        status, body = by_prompt[prompt]
+        return httpx.Response(status, text=body)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = GeminiClient(http, _gemini_cfg(), api_key=secret)
+        for prompt, status, _, expected_reason in cases:
+            with pytest.raises(LLMError) as exc_info:
+                await client.stream_chat("Sys", [{"role": "user", "parts": [{"text": prompt}]}])
+            assert exc_info.value.status_code == status
+            assert exc_info.value.reason == expected_reason
+            assert secret not in str(exc_info.value)
 
 
 async def test_gemini_errors_missing_key_sse_error_redaction_and_overflow(

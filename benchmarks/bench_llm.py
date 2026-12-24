@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import statistics
 import subprocess
 import sys
 import time
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import httpx
@@ -18,12 +19,9 @@ if __package__ in (None, ""):
 from benchmarks._common import (
     TOOLS,
     JsonMap,
-    as_float,
-    as_int,
     as_map,
     build_system_prompt,
     clip_preview,
-    iter_sse_json,
     read_memory_mb,
     read_soc_temp_c,
     saved_location_keys,
@@ -38,34 +36,7 @@ from benchmarks._eval import (
     load_eval_cases,
 )
 from core.config import AppConfig, PromptsConfig, Tone, load_config, load_prompts
-
-
-@dataclass(frozen=True, slots=True)
-class ToolCall:
-    call_id: str
-    name: str
-    arguments: str
-
-
-@dataclass(slots=True)
-class _ToolCallBuilder:
-    call_id: str
-    name: str = ""
-    arguments: str = ""
-
-
-@dataclass(frozen=True, slots=True)
-class StreamResult:
-    content: str
-    reasoning: str
-    tool_calls: tuple[ToolCall, ...]
-    ttft_ms: float
-    elapsed_ms: float
-    prompt_ms: float | None
-    prompt_n: int | None
-    cache_n: int | None
-    leaked_think: bool
-    watchdog_tripped: bool
+from core.llm_client import LLMResponse, LocalLlamaClient, ToolCallRequest
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,17 +85,21 @@ class CliArgs:
     json_out: Path | None
 
 
-def _result_preview(result: StreamResult) -> str:
-    if result.content.strip():
-        return clip_preview(result.content)
+def _args_as_str(arguments: str | JsonMap) -> str:
+    return arguments if isinstance(arguments, str) else json.dumps(arguments, separators=(",", ":"))
+
+
+def _result_preview(result: LLMResponse) -> str:
+    if result.text.strip():
+        return clip_preview(result.text)
     if result.tool_calls:
         call = result.tool_calls[0]
-        return clip_preview(f"tool:{call.name}({call.arguments})")
+        return clip_preview(f"tool:{call.name}({_args_as_str(call.arguments)})")
     return ""
 
 
 def _turn_error(
-    result: StreamResult,
+    result: LLMResponse,
     expected_tool: str | None,
     expected_args: Mapping[str, ExpectedArgValue] = EMPTY_ARGS,
     expected_duration_seconds: int | None = None,
@@ -132,7 +107,7 @@ def _turn_error(
     if expected_tool is None:
         if result.tool_calls:
             return f"got={result.tool_calls[0].name}"
-        if not result.content.strip():
+        if not result.text.strip():
             return "empty reply"
         return None
     if not result.tool_calls:
@@ -142,67 +117,14 @@ def _turn_error(
     call = result.tool_calls[0]
     if call.name != expected_tool:
         return f"got={call.name}"
-    return check_tool_args(call.name, call.arguments, expected_args, expected_duration_seconds)
-
-
-def _merge_tool_call_deltas(
-    tool_builders: dict[int, _ToolCallBuilder], raw_deltas: list[object]
-) -> None:
-    for delta_obj in raw_deltas:
-        delta = as_map(delta_obj)
-        index = as_int(delta.get("index")) or 0
-        builder = tool_builders.setdefault(index, _ToolCallBuilder(call_id=f"call_{index}"))
-        if isinstance(call_id := delta.get("id"), str) and call_id:
-            builder.call_id = call_id
-        function_delta = as_map(delta.get("function"))
-        # llama-server emits cumulative prefixes for function.name rather than diffs
-        if isinstance(name := function_delta.get("name"), str) and name:
-            builder.name = (
-                name if (not builder.name or name.startswith(builder.name)) else builder.name + name
-            )
-        if isinstance(arguments := function_delta.get("arguments"), str) and arguments:
-            builder.arguments += arguments
-
-
-@dataclass(slots=True)
-class _LlamaStreamState:
-    content_parts: list[str]
-    reasoning_parts: list[str]
-    tool_builders: dict[int, _ToolCallBuilder]
-    first_token_ts: float | None = None
-    prompt_ms: float | None = None
-    prompt_n: int | None = None
-    cache_n: int | None = None
-
-    def mark_first_token(self) -> None:
-        if self.first_token_ts is None:
-            self.first_token_ts = time.perf_counter()
-
-
-def _consume_llama_chunk(state: _LlamaStreamState, chunk: JsonMap) -> None:
-    if timings := as_map(chunk.get("timings")):
-        state.prompt_ms = as_float(timings.get("prompt_ms"))
-        state.prompt_n = as_int(timings.get("prompt_n"))
-        state.cache_n = as_int(timings.get("cache_n"))
-    choices = chunk.get("choices")
-    if not isinstance(choices, list) or not choices:
-        return
-    delta = as_map(as_map(choices[0]).get("delta"))
-    if isinstance(content := delta.get("content"), str) and content:
-        state.mark_first_token()
-        state.content_parts.append(content)
-    if isinstance(reasoning := delta.get("reasoning_content"), str) and reasoning:
-        state.mark_first_token()
-        state.reasoning_parts.append(reasoning)
-    if isinstance(tool_deltas := delta.get("tool_calls"), list) and tool_deltas:
-        state.mark_first_token()
-        _merge_tool_call_deltas(state.tool_builders, tool_deltas)
+    return check_tool_args(
+        call.name, _args_as_str(call.arguments), expected_args, expected_duration_seconds
+    )
 
 
 @dataclass(slots=True)
 class LlamaRunner:
-    client: httpx.Client
-    url: str
+    llama: LocalLlamaClient
     cfg: AppConfig
     prompts: PromptsConfig
     location_keys: tuple[str, ...] = ()
@@ -216,110 +138,53 @@ class LlamaRunner:
                 messages.append({"role": "assistant", "content": example.assistant})
         return messages
 
-    def _build_payload(
+    async def stream(
         self,
         messages: list[JsonMap],
         temp: float,
         *,
         thinking: bool,
         tools: tuple[JsonMap, ...] = TOOLS,
-    ) -> JsonMap:
+    ) -> LLMResponse:
         llm = self.cfg.llm
-        return {
-            "model": llm.model_name, "messages": messages, "tools": list(tools),
-            "temperature": temp, "top_k": llm.top_k, "repeat_penalty": llm.repeat_penalty,
-            "max_tokens": llm.tier3_max_tokens if thinking else llm.tier2_max_tokens,
-            "stream": True, "cache_prompt": True,
-            "chat_template_kwargs": {"enable_thinking": thinking},
-            "thinking_budget_tokens": llm.tier3_thinking_budget if thinking else 0,
-        }
-
-    def stream(
-        self,
-        messages: list[JsonMap],
-        temp: float,
-        *,
-        thinking: bool,
-        tools: tuple[JsonMap, ...] = TOOLS,
-    ) -> StreamResult:
-        payload = self._build_payload(messages, temp, thinking=thinking, tools=tools)
-        start = time.perf_counter()
-        state = _LlamaStreamState(content_parts=[], reasoning_parts=[], tool_builders={})
-        watchdog_tripped = False
-
-        with self.client.stream("POST", f"{self.url}/v1/chat/completions", json=payload) as resp:
-            if resp.is_error:
-                resp.read()
-            resp.raise_for_status()
-            for chunk in iter_sse_json(resp, stop_token="[DONE]"):
-                _consume_llama_chunk(state, chunk)
-                if (
-                    thinking
-                    and not state.content_parts
-                    and not state.tool_builders
-                    and (time.perf_counter() - start) > self.cfg.llm.tier3_watchdog_seconds
-                ):
-                    watchdog_tripped = True
-                    break
-
-        elapsed_ms = (time.perf_counter() - start) * 1000.0
-        ttft_ms = (
-            (state.first_token_ts - start) * 1000.0
-            if state.first_token_ts is not None
-            else elapsed_ms
-        )
-        full_content = "".join(state.content_parts)
-        full_reasoning = "".join(state.reasoning_parts)
-        calls = tuple(
-            ToolCall(call_id=b.call_id, name=b.name, arguments=b.arguments)
-            for _, b in sorted(state.tool_builders.items())
-            if b.name
-        )
-        leaked = ("<think>" in full_content or "</think>" in full_content) or (
-            not thinking and bool(full_reasoning.strip())
-        )
-        return StreamResult(
-            content=full_content, reasoning=full_reasoning, tool_calls=calls, ttft_ms=ttft_ms,
-            elapsed_ms=elapsed_ms, prompt_ms=state.prompt_ms, prompt_n=state.prompt_n,
-            cache_n=state.cache_n, leaked_think=leaked, watchdog_tripped=watchdog_tripped,
+        return await self.llama.stream_chat(
+            messages,
+            tools,
+            temperature=temp,
+            max_tokens=llm.tier3_max_tokens if thinking else llm.tier2_max_tokens,
+            thinking=thinking,
+            thinking_budget=llm.tier3_thinking_budget if thinking else 0,
+            watchdog_seconds=llm.tier3_watchdog_seconds if thinking else None,
         )
 
-    def _reply_after_tool(
-        self, messages: list[JsonMap], call: ToolCall, output: str
-    ) -> StreamResult:
+    async def _reply_after_tool(
+        self, messages: list[JsonMap], call: ToolCallRequest, output: str
+    ) -> LLMResponse:
         tool_call_obj: JsonMap = {
-            "id": call.call_id, "type": "function",
-            "function": {"name": call.name, "arguments": call.arguments},
+            "id": call.call_id,
+            "type": "function",
+            "function": {"name": call.name, "arguments": _args_as_str(call.arguments)},
         }
         messages.append({"role": "assistant", "content": None, "tool_calls": [tool_call_obj]})
         messages.append({
             "role": "tool", "tool_call_id": call.call_id, "name": call.name, "content": output,
         })
-        return self.stream(messages, self.cfg.llm.post_tool_temperature, thinking=False)
+        return await self.stream(messages, self.cfg.llm.post_tool_temperature, thinking=False)
 
-    def _run_error_recovery(
-        self, case: EvalCase, messages: list[JsonMap], first: StreamResult
+    async def _run_error_recovery(
+        self, case: EvalCase, messages: list[JsonMap], first: LLMResponse
     ) -> CaseOutcome:
-        if (
-            t1_err := _turn_error(
-                first, case.expected_tool, case.expected_args, case.expected_duration_seconds
-            )
-        ) is not None:
-            return CaseOutcome(
-                case_id=case.case_id, group=case.group, passed=False, detail=f"t1 {t1_err}",
-                ttft_ms=first.ttft_ms, elapsed_ms=first.elapsed_ms,
-                leaked_think=first.leaked_think, reasoning_chars=0,
-                preview=_result_preview(first),
-            )
         first_call = first.tool_calls[0]
-        second = self._reply_after_tool(messages, first_call, case.synthetic_tool_result or "")
-        leaked = first.leaked_think or second.leaked_think
-        sig1 = canonical_call_signature(first_call.name, first_call.arguments)
+        second = await self._reply_after_tool(
+            messages, first_call, case.synthetic_tool_result or ""
+        )
+        leaked = first.leaked_thoughts > 0 or second.leaked_thoughts > 0
+        sig1 = canonical_call_signature(first_call.name, _args_as_str(first_call.arguments))
         repeated = any(
-            canonical_call_signature(call.name, call.arguments) == sig1
+            canonical_call_signature(call.name, _args_as_str(call.arguments)) == sig1
             for call in second.tool_calls
         )
-        has_output = bool(second.content.strip()) or bool(second.tool_calls)
+        has_output = bool(second.text.strip()) or bool(second.tool_calls)
         passed = not repeated and has_output and not leaked
         detail = (
             "repeated call" if repeated
@@ -333,34 +198,23 @@ class LlamaRunner:
             leaked_think=leaked, reasoning_chars=0, preview=_result_preview(second),
         )
 
-    def _run_followup(
+    async def _run_followup(
         self,
         case: EvalCase,
         followup_prompt: str,
         messages: list[JsonMap],
-        first: StreamResult,
+        first: LLMResponse,
         temp: float,
     ) -> CaseOutcome:
-        if (
-            t1_err := _turn_error(
-                first, case.expected_tool, case.expected_args, case.expected_duration_seconds
-            )
-        ) is not None:
-            return CaseOutcome(
-                case_id=case.case_id, group=case.group, passed=False, detail=f"t1 {t1_err}",
-                ttft_ms=first.ttft_ms, elapsed_ms=first.elapsed_ms,
-                leaked_think=first.leaked_think, reasoning_chars=0,
-                preview=_result_preview(first),
-            )
+        leaked = first.leaked_thoughts > 0
         elapsed_ms = first.elapsed_ms
-        leaked = first.leaked_think
 
         if first.tool_calls and case.synthetic_tool_result is not None:
-            synth = self._reply_after_tool(
+            synth = await self._reply_after_tool(
                 messages, first.tool_calls[0], case.synthetic_tool_result
             )
             elapsed_ms += synth.elapsed_ms
-            leaked = leaked or synth.leaked_think
+            leaked = leaked or synth.leaked_thoughts > 0
             if (synth_err := _turn_error(synth, expected_tool=None)) is not None:
                 return CaseOutcome(
                     case_id=case.case_id, group=case.group, passed=False,
@@ -368,18 +222,18 @@ class LlamaRunner:
                     elapsed_ms=elapsed_ms, leaked_think=leaked, reasoning_chars=0,
                     preview=_result_preview(synth),
                 )
-            messages.append({"role": "assistant", "content": synth.content})
+            messages.append({"role": "assistant", "content": synth.text})
         else:
-            messages.append({"role": "assistant", "content": first.content})
+            messages.append({"role": "assistant", "content": first.text})
 
         turn2_user = followup_prompt
         if case.followup_tone is not None:
             note = self.prompts.tone_switch_note.format(tone=case.followup_tone)
             turn2_user = f"{note}\n\n{turn2_user}"
         messages.append({"role": "user", "content": turn2_user})
-        second = self.stream(messages, temp, thinking=False)
+        second = await self.stream(messages, temp, thinking=False)
         elapsed_ms += second.elapsed_ms
-        leaked = leaked or second.leaked_think
+        leaked = leaked or second.leaked_thoughts > 0
         t2_err = _turn_error(second, case.followup_expected_tool, case.followup_expected_args)
 
         passed = t2_err is None and not leaked
@@ -394,45 +248,54 @@ class LlamaRunner:
             reasoning_chars=0, preview=_result_preview(second),
         )
 
-    def run_case(self, case: EvalCase, temp: float) -> CaseOutcome:
+    async def run_case(self, case: EvalCase, temp: float) -> CaseOutcome:
         messages = self.base_messages(case.tone)
         messages.append({"role": "user", "content": case.prompt})
-        first = self.stream(messages, temp, thinking=case.thinking)
-        if case.group == "error_recovery":
-            return self._run_error_recovery(case, messages, first)
-        if case.followup_prompt is not None:
-            return self._run_followup(case, case.followup_prompt, messages, first, temp)
-
-        reasoning_chars = len(first.reasoning)
-        turn_err = _turn_error(
+        first = await self.stream(messages, temp, thinking=case.thinking)
+        t1_err = _turn_error(
             first, case.expected_tool, case.expected_args, case.expected_duration_seconds
         )
+        leaked = first.leaked_thoughts > 0
+        if case.group == "error_recovery" or case.followup_prompt is not None:
+            if t1_err is not None:
+                return CaseOutcome(
+                    case_id=case.case_id, group=case.group, passed=False, detail=f"t1 {t1_err}",
+                    ttft_ms=first.ttft_ms, elapsed_ms=first.elapsed_ms,
+                    leaked_think=leaked, reasoning_chars=0,
+                    preview=_result_preview(first),
+                )
+            if case.group == "error_recovery":
+                return await self._run_error_recovery(case, messages, first)
+            assert case.followup_prompt is not None
+            return await self._run_followup(case, case.followup_prompt, messages, first, temp)
+
+        reasoning_chars = len(first.reasoning)
         if case.thinking:
             passed = (
-                not first.watchdog_tripped and not first.leaked_think
-                and bool(first.reasoning.strip()) and turn_err is None
+                not first.watchdog_tripped and not leaked
+                and bool(first.reasoning.strip()) and t1_err is None
             )
             detail = (
                 "watchdog" if first.watchdog_tripped
-                else "think leak" if first.leaked_think
+                else "think leak" if leaked
                 else "no reasoning" if not first.reasoning.strip()
-                else turn_err if turn_err is not None
+                else t1_err if t1_err is not None
                 else f"reason={reasoning_chars}ch"
             )
         else:
-            passed = turn_err is None and not first.leaked_think
+            passed = t1_err is None and not leaked
             detail = (
-                turn_err if turn_err is not None
-                else "think leak" if first.leaked_think
+                t1_err if t1_err is not None
+                else "think leak" if leaked
                 else f"got={case.expected_tool or 'text'}"
             )
         return CaseOutcome(
             case_id=case.case_id, group=case.group, passed=passed, detail=detail,
-            ttft_ms=first.ttft_ms, elapsed_ms=first.elapsed_ms, leaked_think=first.leaked_think,
+            ttft_ms=first.ttft_ms, elapsed_ms=first.elapsed_ms, leaked_think=leaked,
             reasoning_chars=reasoning_chars, preview=_result_preview(first),
         )
 
-    def run_kv_check(self, temp: float) -> KvCheck:
+    async def run_kv_check(self, temp: float) -> KvCheck:
         # Prepend nonce at token prefix 0 (both tool block and system prompt) so Turn 1 is cold
         nonce = f"[kv:{time.monotonic_ns()}] "
         messages = self.base_messages("neutral")
@@ -445,10 +308,10 @@ class LlamaRunner:
         kv_tools: tuple[JsonMap, ...] = (busted_tool0, *TOOLS[1:])
 
         messages.append({"role": "user", "content": "What is the capital of Canada?"})
-        turn1 = self.stream(messages, temp, thinking=False, tools=kv_tools)
-        messages.append({"role": "assistant", "content": turn1.content or "Ottawa."})
+        turn1 = await self.stream(messages, temp, thinking=False, tools=kv_tools)
+        messages.append({"role": "assistant", "content": turn1.text or "Ottawa."})
         messages.append({"role": "user", "content": "How far is it from Montreal?"})
-        turn2 = self.stream(messages, temp, thinking=False, tools=kv_tools)
+        turn2 = await self.stream(messages, temp, thinking=False, tools=kv_tools)
 
         if turn2.cache_n is not None and turn2.prompt_n is not None and turn1.prompt_n is not None:
             cache_hit = (
@@ -549,30 +412,35 @@ def _parse_args(cfg: AppConfig) -> CliArgs:
     )
 
 
+async def _run_async(args: CliArgs, cfg: AppConfig, prompts: PromptsConfig) -> None:
+    cases = load_eval_cases(args.eval_file)
+    location_keys = saved_location_keys(cfg.addresses)
+    llm_cfg = replace(cfg.llm, base_url=args.url)
+    runs: list[TempRun] = []
+    async with httpx.AsyncClient() as http:
+        runner = LlamaRunner(
+            llama=LocalLlamaClient(http, llm_cfg),
+            cfg=cfg,
+            prompts=prompts,
+            location_keys=location_keys,
+        )
+        for temp in args.temps:
+            outcomes = tuple([await runner.run_case(case, temp) for case in cases])
+            kv_check = await runner.run_kv_check(temp)
+            runs.append(TempRun(temperature=temp, outcomes=outcomes, kv_check=kv_check))
+    hw = _read_hw(args.server_pid)
+    _print_report(runs, hw)
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        report = {"url": args.url, "hardware": asdict(hw), "runs": [asdict(run) for run in runs]}
+        args.json_out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+
 def main() -> None:
     cfg = load_config()
     prompts = load_prompts()
     args = _parse_args(cfg)
-    cases = load_eval_cases(args.eval_file)
-    timeout = httpx.Timeout(cfg.llm.read_timeout_s, connect=cfg.llm.connect_timeout_s)
-    location_keys = saved_location_keys(cfg.addresses)
-    with httpx.Client(timeout=timeout) as client:
-        runner = LlamaRunner(
-            client=client, url=args.url, cfg=cfg, prompts=prompts, location_keys=location_keys
-        )
-        runs = [
-            TempRun(
-                temperature=temp,
-                outcomes=tuple(runner.run_case(case, temp) for case in cases),
-                kv_check=runner.run_kv_check(temp),
-            )
-            for temp in args.temps
-        ]
-    hw = _read_hw(args.server_pid)
-    _print_report(runs, hw)
-    if args.json_out is not None:
-        report = {"url": args.url, "hardware": asdict(hw), "runs": [asdict(run) for run in runs]}
-        args.json_out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    asyncio.run(_run_async(args, cfg, prompts))
 
 
 if __name__ == "__main__":

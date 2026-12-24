@@ -4,12 +4,13 @@ import asyncio
 import copy
 import inspect
 import json
+import math
 import os
 import string
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import NoReturn
+from typing import Literal, NoReturn
 
 import httpx
 
@@ -20,6 +21,7 @@ __all__ = [
     "ContextOverflowError",
     "GeminiClient",
     "LLMError",
+    "LLMErrorReason",
     "LLMResponse",
     "LLMUnavailableError",
     "LocalLlamaClient",
@@ -28,6 +30,7 @@ __all__ = [
 ]
 
 type OnTokenCallback = Callable[[str], Awaitable[None] | None]
+type LLMErrorReason = Literal["invalid_api_key", "thinking_config", "thought_signature"]
 
 _GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 _GEMINI_ENV_KEYS: tuple[str, ...] = ("GOOGLE_AI_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")
@@ -53,7 +56,16 @@ _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
 
 class LLMError(Exception):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        reason: LLMErrorReason | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.reason = reason
 
 
 class LLMUnavailableError(LLMError):
@@ -83,6 +95,11 @@ class LLMResponse:
     elapsed_ms: float
     watchdog_tripped: bool = False
     gemini_raw_parts: tuple[JsonMap, ...] = ()
+    reasoning: str = ""
+    prompt_ms: float | None = None
+    prompt_n: int | None = None
+    cache_n: int | None = None
+    leaked_thoughts: int = 0
 
 
 def _trailing_prefix_len(lower_text: str, tag: str) -> int:
@@ -98,6 +115,7 @@ class _ThinkTagStripper:
     def __init__(self) -> None:
         self._in_think = False
         self._pending = ""
+        self.saw_think_tag = False
 
     def feed(self, chunk: str) -> str:
         if not chunk:
@@ -114,6 +132,8 @@ class _ThinkTagStripper:
                 if not self._in_think and idx > 0:
                     emitted.append(buf[:idx])
                 buf = buf[idx + len(tag) :]
+                if not self._in_think:
+                    self.saw_think_tag = True
                 self._in_think = not self._in_think
                 continue
             keep = _trailing_prefix_len(lower, tag)
@@ -158,6 +178,7 @@ class _LlamaAccumulator(_StreamState):
     stripper: _ThinkTagStripper = field(default_factory=_ThinkTagStripper)
     has_usage: bool = False
     has_reasoning_tokens: bool = False
+    timings_prompt_ms: float | None = None
     timings_cache_n: int | None = None
     timings_prompt_n: int | None = None
     timings_predicted_n: int | None = None
@@ -168,6 +189,7 @@ class _GeminiAccumulator(_StreamState):
     text_parts: list[str] = field(default_factory=list)
     raw_parts: list[JsonMap] = field(default_factory=list)
     calls: list[ToolCallRequest] = field(default_factory=list)
+    leaked_thoughts: int = 0
 
 
 def _as_map(value: object) -> JsonMap:
@@ -176,6 +198,16 @@ def _as_map(value: object) -> JsonMap:
 
 def _as_int(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _as_float(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        num = float(value)
+    except OverflowError:
+        return None
+    return num if math.isfinite(num) and num >= 0.0 else None
 
 
 def _build_timeout(connect_s: float, read_s: float) -> httpx.Timeout:
@@ -188,13 +220,31 @@ def _timings_ms(start: float, first_ts: float | None, now: float) -> tuple[float
     return elapsed_ms, ttft_ms
 
 
+def _classify_http_error_reason(lowered: str) -> LLMErrorReason | None:
+    if "api key" in lowered or "api_key_invalid" in lowered:
+        return "invalid_api_key"
+    if "thought_signature" in lowered or "thought signature" in lowered:
+        return "thought_signature"
+    if "thinking" in lowered or "thinkinglevel" in lowered or "thinkingbudget" in lowered:
+        return "thinking_config"
+    return None
+
+
 def _raise_http_error(provider: str, status_code: int, body: str) -> NoReturn:
     # Never interpolate raw error bodies into exceptions to avoid leaking backend secrets
-    if status_code == 400 and any(m in body.lower() for m in _OVERFLOW_MARKERS):
-        raise ContextOverflowError(f"{provider} context window exceeded.")
+    lowered = body.lower()
+    reason = _classify_http_error_reason(lowered)
+    if status_code == 400 and any(m in lowered for m in _OVERFLOW_MARKERS):
+        raise ContextOverflowError(
+            f"{provider} context window exceeded.", status_code=status_code, reason=reason
+        )
     if status_code == 429 or status_code >= 500:
-        raise LLMUnavailableError(f"{provider} returned HTTP {status_code}.")
-    raise LLMError(f"{provider} returned HTTP {status_code}.")
+        raise LLMUnavailableError(
+            f"{provider} returned HTTP {status_code}.", status_code=status_code, reason=reason
+        )
+    raise LLMError(
+        f"{provider} returned HTTP {status_code}.", status_code=status_code, reason=reason
+    )
 
 
 def _check_sse_error(provider: str, chunk: JsonMap) -> None:
@@ -386,6 +436,18 @@ class LocalLlamaClient:
             acc.content_parts.append(tail)
             await _emit_token(on_token, tail)
 
+        return self._build_response(
+            acc, start=start, thinking=thinking, watchdog_tripped=watchdog_tripped
+        )
+
+    def _build_response(
+        self,
+        acc: _LlamaAccumulator,
+        *,
+        start: float,
+        thinking: bool,
+        watchdog_tripped: bool,
+    ) -> LLMResponse:
         elapsed_ms, ttft_ms = _timings_ms(start, acc.first_token_ts, self._clock())
         if acc.has_usage:
             prompt_tokens = acc.prompt_tokens
@@ -399,13 +461,20 @@ class LocalLlamaClient:
             est = len(acc.reasoning_parts)
             thinking_tokens = min(comp_tokens, est) if comp_tokens > 0 else est
 
+        text = "".join(acc.content_parts)
+        reasoning = "".join(acc.reasoning_parts)
+        leaked = int(
+            acc.stripper.saw_think_tag
+            or _THINK_CLOSE in text.translate(_ASCII_LOWER)
+            or (not thinking and bool(reasoning.strip()))
+        )
         calls = tuple(
             ToolCallRequest(call_id=b.call_id, name=b.name, arguments=b.arguments)
             for _, b in sorted(acc.tool_builders.items())
             if b.name
         )
         return LLMResponse(
-            text="".join(acc.content_parts),
+            text=text,
             tool_calls=calls,
             model_name=self._cfg.model_name,
             prompt_tokens=prompt_tokens,
@@ -414,6 +483,11 @@ class LocalLlamaClient:
             ttft_ms=ttft_ms,
             elapsed_ms=elapsed_ms,
             watchdog_tripped=watchdog_tripped,
+            reasoning=reasoning,
+            prompt_ms=acc.timings_prompt_ms,
+            prompt_n=acc.timings_prompt_n,
+            cache_n=acc.timings_cache_n,
+            leaked_thoughts=leaked,
         )
 
     async def _consume_chunk(
@@ -435,6 +509,8 @@ class LocalLlamaClient:
                 acc.has_reasoning_tokens = True
 
         if timings := _as_map(chunk.get("timings")):
+            if (pms := _as_float(timings.get("prompt_ms"))) is not None:
+                acc.timings_prompt_ms = pms
             if (cn := _as_int(timings.get("cache_n"))) is not None:
                 acc.timings_cache_n = cn
             if (pn := _as_int(timings.get("prompt_n"))) is not None:
@@ -552,6 +628,7 @@ class GeminiClient:
             ttft_ms=ttft_ms,
             elapsed_ms=elapsed_ms,
             gemini_raw_parts=tuple(acc.raw_parts),
+            leaked_thoughts=acc.leaked_thoughts,
         )
 
     def _disarm_ttft(
@@ -595,6 +672,7 @@ class GeminiClient:
             # Preserve every signed or non-empty part verbatim so thoughtSignature survives
             acc.raw_parts.append(part)
             if part.get("thought") is True:
+                acc.leaked_thoughts += 1
                 continue
             if isinstance(text := part.get("text"), str) and text:
                 self._disarm_ttft(acc, start, ttft_cm)

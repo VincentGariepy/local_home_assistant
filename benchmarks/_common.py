@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from datetime import date
 from pathlib import Path
 
-import httpx
-
-from core.config import AddressesSettingsConfig, PromptsConfig, Tone, load_addresses
+from core.config import (
+    AddressesConfig,
+    AddressesSettingsConfig,
+    PromptsConfig,
+    Tone,
+    load_addresses,
+)
+from core.engine import build_system_prompt as _engine_build_system_prompt
 from tools.calc_tool import CALCULATE_TOOL_SCHEMA
 from tools.places_tools import GET_ROUTE_TOOL_SCHEMA
 from tools.registry import JsonMap as JsonMap
+from tools.registry import ToolSchema
 from tools.search_tool import WEB_SEARCH_TOOL_SCHEMA
 from tools.session_tools import END_CHAT_TOOL_SCHEMA, GET_TIME_TOOL_SCHEMA
 from tools.timer_tool import TIMER_TOOL_SCHEMAS
@@ -20,17 +26,18 @@ DEFAULT_LOCATION_KEYS: tuple[str, ...] = (
     "home_address", "chantal_address", "olivia_address",
 )
 
-TOOLS: tuple[JsonMap, ...] = tuple(
-    schema.to_openai_schema()
-    for schema in (
-        *TIMER_TOOL_SCHEMAS,
-        GET_WEATHER_TOOL_SCHEMA,
-        GET_ROUTE_TOOL_SCHEMA,
-        WEB_SEARCH_TOOL_SCHEMA,
-        CALCULATE_TOOL_SCHEMA,
-        END_CHAT_TOOL_SCHEMA,
-        GET_TIME_TOOL_SCHEMA,
-    )
+ALL_TOOL_SCHEMAS: tuple[ToolSchema, ...] = (
+    *TIMER_TOOL_SCHEMAS,
+    GET_WEATHER_TOOL_SCHEMA,
+    GET_ROUTE_TOOL_SCHEMA,
+    WEB_SEARCH_TOOL_SCHEMA,
+    CALCULATE_TOOL_SCHEMA,
+    END_CHAT_TOOL_SCHEMA,
+    GET_TIME_TOOL_SCHEMA,
+)
+TOOLS: tuple[JsonMap, ...] = tuple(s.to_openai_schema() for s in ALL_TOOL_SCHEMAS)
+GEMINI_TOOL_DECLARATIONS: tuple[JsonMap, ...] = tuple(
+    s.to_gemini_declaration() for s in ALL_TOOL_SCHEMAS
 )
 
 
@@ -47,10 +54,6 @@ def as_map(value: object) -> JsonMap:
 
 def as_int(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
-def as_float(value: object) -> float | None:
-    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
 def clip_preview(text: str, limit: int = 58) -> str:
@@ -70,15 +73,8 @@ def build_system_prompt(
     tone: Tone,
     location_keys: tuple[str, ...] = (),
 ) -> str:
-    # Date-only (never HH:MM) keeps llama-server's KV prefix cache warm across turns
-    parts = [prompts.system_prompt(tone), f"Today's date is {date.today().isoformat()}."]
-    if location_keys:
-        keys = ", ".join(location_keys)
-        parts.append(
-            "Saved location keys (use these exact keys for home or known people, "
-            f"default to home_address): {keys}."
-        )
-    return "\n".join(parts)
+    addresses = AddressesConfig(locations={key: key for key in location_keys})
+    return _engine_build_system_prompt(prompts, tone, addresses, today=date.today())
 
 
 def tool_parameters(tool_name: str) -> tuple[JsonMap, frozenset[str]]:
@@ -131,18 +127,6 @@ def merge_tool_args(tool_name: str, raw_arguments: str) -> JsonMap | None:
             continue
         merged[key] = value
     return merged
-
-
-def iter_sse_json(response: httpx.Response, *, stop_token: str | None = None) -> Iterator[JsonMap]:
-    for line in response.iter_lines():
-        if not line.startswith("data:"):
-            continue
-        body = line[5:].strip()
-        if not body:
-            continue
-        if stop_token is not None and body == stop_token:
-            break
-        yield as_map(json.loads(body))
 
 
 def read_memory_mb(pid: int | None = None) -> tuple[float, float]:

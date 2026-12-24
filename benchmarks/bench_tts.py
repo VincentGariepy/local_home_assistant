@@ -22,7 +22,7 @@ if __package__ in (None, ""):
 
 from audio import pcm
 from audio.tts import DEFAULT_KOKORO_DIR, TTSEngine, create_tts_engine
-from benchmarks._common import iter_sse_json, read_memory_mb, read_soc_temp_c
+from benchmarks._common import read_memory_mb, read_soc_temp_c
 from core.config import AppConfig, Tone, load_config
 
 
@@ -98,12 +98,22 @@ def _concurrent_llm(url: str | None, model: str) -> Iterator[_LlmLoadStats | Non
                             resp.read()
                         resp.raise_for_status()
                         stats.requests += 1
-                        for _ in iter_sse_json(resp, stop_token="[DONE]"):
+                        for line in resp.iter_lines():
+                            if not line.startswith("data:"):
+                                continue
+                            body = line[5:].strip()
+                            if body == "[DONE]":
+                                break
+                            if not body:
+                                continue
+                            parsed: object = json.loads(body)
+                            if not isinstance(parsed, dict) or parsed.get("error"):
+                                raise ValueError("llama-server returned SSE error frame")
                             stats.sse_events += 1
                             ready.set()
                             if stop.is_set():
                                 break
-                except (httpx.HTTPError, json.JSONDecodeError) as exc:
+                except (httpx.HTTPError, ValueError) as exc:
                     stats.errors += 1
                     stats.last_error = str(exc)
                     ready.set()
