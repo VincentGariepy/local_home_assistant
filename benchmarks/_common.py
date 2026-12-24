@@ -12,6 +12,7 @@ from tools.calc_tool import CALCULATE_TOOL_SCHEMA
 from tools.places_tools import GET_ROUTE_TOOL_SCHEMA
 from tools.registry import JsonMap as JsonMap
 from tools.search_tool import WEB_SEARCH_TOOL_SCHEMA
+from tools.session_tools import END_CHAT_TOOL_SCHEMA, GET_TIME_TOOL_SCHEMA
 from tools.timer_tool import TIMER_TOOL_SCHEMAS
 from tools.weather_tools import GET_WEATHER_TOOL_SCHEMA
 
@@ -27,6 +28,8 @@ TOOLS: tuple[JsonMap, ...] = tuple(
         GET_ROUTE_TOOL_SCHEMA,
         WEB_SEARCH_TOOL_SCHEMA,
         CALCULATE_TOOL_SCHEMA,
+        END_CHAT_TOOL_SCHEMA,
+        GET_TIME_TOOL_SCHEMA,
     )
 )
 

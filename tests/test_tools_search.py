@@ -11,6 +11,7 @@ from tools.calc_tool import calculate_tool_spec
 from tools.places_tools import PlacesClient
 from tools.registry import ToolRegistry
 from tools.search_tool import BraveSearchProvider, SearchResult, SearchTool
+from tools.session_tools import session_tool_specs
 from tools.timer_tool import TimerManager
 from tools.weather_tools import WeatherClient
 
@@ -114,7 +115,7 @@ async def test_search_tool_trimming_gap_free_numbering_and_from_config() -> None
     assert await tool.run("nothing") == "No search results found for 'nothing'."
 
 
-async def test_full_seven_tool_registry_openai_and_gemini_parity() -> None:
+async def test_full_nine_tool_registry_openai_and_gemini_parity() -> None:
     class _StubProvider:
         async def search(self, query: str, *, max_results: int) -> list[SearchResult]:
             return [SearchResult(title="Stub", snippet=f"Answer for {query}", url="https://x.test")]
@@ -155,6 +156,7 @@ async def test_full_seven_tool_registry_openai_and_gemini_parity() -> None:
                 places.tool_spec(),
                 SearchTool(_StubProvider()).tool_spec(),
                 calculate_tool_spec(),
+                *session_tool_specs(),
             ]
         )
 
@@ -168,6 +170,8 @@ async def test_full_seven_tool_registry_openai_and_gemini_parity() -> None:
                 "get_route",
                 "web_search",
                 "calculate",
+                "end_chat",
+                "get_current_time",
             }
         )
         for decl in reg.gemini_declarations():
