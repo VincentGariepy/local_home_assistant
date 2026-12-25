@@ -31,6 +31,7 @@ __all__ = [
 
 type OnTokenCallback = Callable[[str], Awaitable[None] | None]
 type LLMErrorReason = Literal["invalid_api_key", "thinking_config", "thought_signature"]
+type _LogitBias = tuple[tuple[int, Literal[False]], ...]
 
 _GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 _GEMINI_ENV_KEYS: tuple[str, ...] = ("GOOGLE_AI_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY")
@@ -340,30 +341,84 @@ class LocalLlamaClient:
         self._base_url = cfg.base_url.rstrip("/")
         self._clock = clock
         self._timeout = _build_timeout(cfg.connect_timeout_s, cfg.read_timeout_s)
+        self._think_ban_bias: _LogitBias | None = None
+        self._think_ban_lock = asyncio.Lock()
 
-    async def tokenize(self, text: str) -> int:
+    async def _post_tokenize(
+        self,
+        content: str,
+        *,
+        add_special: bool | None = None,
+        parse_special: bool | None = None,
+    ) -> list[object]:
+        req_body: JsonMap = {"content": content}
+        if add_special is not None:
+            req_body["add_special"] = add_special
+        if parse_special is not None:
+            req_body["parse_special"] = parse_special
         try:
             resp = await self._client.post(
-                f"{self._base_url}/tokenize", json={"content": text}, timeout=self._timeout
+                f"{self._base_url}/tokenize", json=req_body, timeout=self._timeout
             )
         except httpx.HTTPError:
             raise LLMUnavailableError("Local llama-server tokenize request failed.") from None
 
-        if resp.is_error:
+        if resp.status_code in (408, 429) or resp.status_code >= 500:
             raise LLMUnavailableError(
-                f"Local llama-server tokenize returned HTTP {resp.status_code}."
+                f"Local llama-server tokenize returned HTTP {resp.status_code}.",
+                status_code=resp.status_code,
+            )
+        if not resp.is_success:
+            raise LLMError(
+                f"Local llama-server tokenize returned HTTP {resp.status_code}.",
+                status_code=resp.status_code,
             )
         try:
             payload: object = resp.json()
         except ValueError:
-            raise LLMUnavailableError(
-                "Local llama-server tokenize returned invalid JSON."
-            ) from None
+            raise LLMError("Local llama-server tokenize returned invalid JSON.") from None
 
         tokens = _as_map(payload).get("tokens")
         if not isinstance(tokens, list):
-            raise LLMUnavailableError("Local llama-server tokenize response missing tokens list.")
-        return len(tokens)
+            raise LLMError("Local llama-server tokenize response missing tokens list.")
+        return tokens
+
+    async def _get_think_ban_bias(self) -> _LogitBias:
+        if (cached := self._think_ban_bias) is not None:
+            return cached
+        async with self._think_ban_lock:
+            if self._think_ban_bias is not None:
+                return self._think_ban_bias
+            token_ids: list[int] = []
+            try:
+                for tag in (_THINK_OPEN, _THINK_CLOSE):
+                    # add_special=False avoids BOS prefixes hiding single-token special tags
+                    tokens = await self._post_tokenize(
+                        tag, add_special=False, parse_special=True
+                    )
+                    if (
+                        len(tokens) == 1
+                        and (tid := _as_int(tokens[0])) is not None
+                        and tid >= 0
+                        and tid not in token_ids
+                    ):
+                        token_ids.append(tid)
+            except LLMUnavailableError:
+                return ()
+            except LLMError:
+                self._think_ban_bias = ()
+                return ()
+            bias: _LogitBias = tuple((tid, False) for tid in token_ids)
+            self._think_ban_bias = bias
+            return bias
+
+    async def tokenize(self, text: str) -> int:
+        try:
+            return len(await self._post_tokenize(text))
+        except LLMUnavailableError:
+            raise
+        except LLMError as exc:
+            raise LLMUnavailableError(str(exc), status_code=exc.status_code) from None
 
     async def stream_chat(
         self,
@@ -392,6 +447,8 @@ class LocalLlamaClient:
         }
         if tools:
             payload["tools"] = list(tools)
+        if not thinking and (think_ban_bias := await self._get_think_ban_bias()):
+            payload["logit_bias"] = think_ban_bias
 
         start = self._clock()
         acc = _LlamaAccumulator()

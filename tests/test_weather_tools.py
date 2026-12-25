@@ -221,6 +221,12 @@ async def test_weather_cache_ttl_eviction_broken_payloads_and_redaction() -> Non
         assert "12.4°C" in first
         calls_after_ok = len(weather_calls)
 
+        tool_handler = weather.tool_spec().handler
+        assert await tool_handler({"location": ""}) == first
+        assert await tool_handler({"location": "   "}) == first
+        with pytest.raises(ValueError, match="non-empty"):
+            await places.geocode("")
+
         now[0] += 599.0
         assert await weather.get_weather("current", "home_address") == first
         assert len(weather_calls) == calls_after_ok

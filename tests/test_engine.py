@@ -113,6 +113,8 @@ def _scripted(
     it = iter(responses)
 
     def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/tokenize":
+            return httpx.Response(404)
         captured.append(json.loads(req.content.decode("utf-8")))
         return next(it)
 
@@ -296,8 +298,10 @@ async def test_whitespace_only_reply_after_think_emits_empty_notice(tmp_path: Pa
 async def test_local_context_overflow_retry_reset_and_mid_stream_block(tmp_path: Path) -> None:
     calls = 0
 
-    def handler(_req: httpx.Request) -> httpx.Response:
+    def handler(req: httpx.Request) -> httpx.Response:
         nonlocal calls
+        if req.url.path == "/tokenize":
+            return httpx.Response(404)
         calls += 1
         if calls in (1, 3, 5):
             return httpx.Response(400, text="request exceeds the available context size")
@@ -363,8 +367,10 @@ async def test_gemini_fallback_404_unconfigured_and_blocks_on_mutation_or_tokens
 ) -> None:
     local_calls = 0
 
-    def local_handler(_req: httpx.Request) -> httpx.Response:
+    def local_handler(req: httpx.Request) -> httpx.Response:
         nonlocal local_calls
+        if req.url.path == "/tokenize":
+            return httpx.Response(404)
         local_calls += 1
         return _local_text_resp(f"Local fallback {local_calls}.")
 

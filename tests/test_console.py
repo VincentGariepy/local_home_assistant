@@ -202,7 +202,10 @@ async def test_console_streaming_filler_stop_end_chat_and_alarm(
         _local_end_chat("Goodbye."),
         _local_text(["Fresh!"]),
     ])
-    rt = _make_runtime(tmp_path, lambda _req: next(responses))
+    rt = _make_runtime(
+        tmp_path,
+        lambda req: httpx.Response(404) if req.url.path == "/tokenize" else next(responses),
+    )
     now = 100.0
     timers = TimerManager(clock=lambda: now)
     timers.add("pasta", seconds=5)

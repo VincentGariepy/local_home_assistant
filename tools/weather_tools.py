@@ -32,7 +32,10 @@ _MAX_COND_CHARS = 16
 
 GET_WEATHER_TOOL_SCHEMA = ToolSchema(
     name="get_weather",
-    description="Fetch current, hourly, or daily weather forecast for a location.",
+    description=(
+        "Fetch current, hourly, or daily weather forecast for a place on Earth. "
+        "Omit location to use home_address."
+    ),
     params=(
         ToolParam("kind", "string", default="current", enum=("current", "hourly", "daily")),
         ToolParam("location", "string", default="home_address"),
@@ -336,9 +339,10 @@ class WeatherClient:
         return _format_daily(geo.formatted_address, data, days=clamped_days)
 
     async def _handle_get_weather(self, args: dict[str, object]) -> str:
+        location = require_str(args, "location", default="home_address").strip() or "home_address"
         return await self.get_weather(
             kind=require_str(args, "kind", default="current"),
-            location=require_str(args, "location", default="home_address"),
+            location=location,
             days=require_int(args, "days", default=3),
         )
 

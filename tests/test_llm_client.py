@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 
 import httpx
 import pytest
@@ -13,6 +13,7 @@ from core.llm_client import (
     GeminiClient,
     LLMError,
     LLMErrorReason,
+    LLMResponse,
     LLMUnavailableError,
     LocalLlamaClient,
     _ThinkTagStripper,
@@ -113,6 +114,8 @@ async def test_local_stream_chat_payload_tokens_and_usage() -> None:
     ]
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/tokenize":
+            return httpx.Response(404)
         assert request.url == httpx.URL("http://127.0.0.1:8080/v1/chat/completions")
         captured.append(json.loads(request.content.decode("utf-8")))
         return httpx.Response(200, content=_sse_bytes(events))
@@ -524,3 +527,168 @@ async def test_gemini_errors_missing_key_sse_error_redaction_and_overflow(
         with pytest.raises(LLMUnavailableError) as rate_err:
             await client.stream_chat("Sys", [{"role": "user", "parts": [{"text": "rate"}]}])
         assert secret not in str(rate_err.value)
+
+
+async def _chat(
+    client: LocalLlamaClient, text: str = "hi", *, thinking: bool = False
+) -> LLMResponse:
+    return await client.stream_chat(
+        [{"role": "user", "content": text}],
+        [],
+        temperature=0.2,
+        max_tokens=100,
+        thinking=thinking,
+    )
+
+
+async def test_local_think_ban_logit_bias_caches_under_contention_and_omits_when_thinking() -> (
+    None
+):
+    tokenize_reqs: list[JsonMap] = []
+    chat_reqs: list[JsonMap] = []
+    ok_sse = _sse_bytes([_delta({"content": "ok"}), "[DONE]"])
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body: JsonMap = json.loads(request.content.decode("utf-8"))
+        if request.url.path == "/tokenize":
+            await asyncio.sleep(0)
+            tokenize_reqs.append(body)
+            tid = 151667 if body["content"] == "<think>" else 151668
+            return httpx.Response(200, json={"tokens": [tid]})
+        chat_reqs.append(body)
+        return httpx.Response(200, content=ok_sse)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = LocalLlamaClient(http, _llm_cfg())
+        await _chat(client, "Think", thinking=True)
+        assert tokenize_reqs == []
+        assert "logit_bias" not in chat_reqs[0]
+
+        await asyncio.gather(_chat(client, "A"), _chat(client, "B"))
+        await _chat(client, "Think again", thinking=True)
+
+    assert tokenize_reqs == [
+        {"content": "<think>", "add_special": False, "parse_special": True},
+        {"content": "</think>", "add_special": False, "parse_special": True},
+    ]
+    assert chat_reqs[1]["logit_bias"] == [[151667, False], [151668, False]]
+    assert chat_reqs[2]["logit_bias"] == [[151667, False], [151668, False]]
+    assert "logit_bias" not in chat_reqs[3]
+
+
+@pytest.mark.parametrize(
+    ("token_map", "expected_bias"),
+    [
+        ({"<think>": [10, 20], "</think>": [True]}, None),
+        ({"<think>": [-1], "</think>": []}, None),
+        ({"<think>": [77], "</think>": [77]}, [[77, False]]),
+        ({"<think>": [10, 20], "</think>": [88]}, [[88, False]]),
+    ],
+)
+async def test_local_think_ban_skips_invalid_ids_and_deduplicates(
+    token_map: dict[str, list[object]],
+    expected_bias: list[list[int | bool]] | None,
+) -> None:
+    ok_sse = _sse_bytes([_delta({"content": "ok"}), "[DONE]"])
+    tokenize_hits = 0
+    chat_reqs: list[JsonMap] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal tokenize_hits
+        body: JsonMap = json.loads(request.content.decode("utf-8"))
+        if request.url.path == "/tokenize":
+            tokenize_hits += 1
+            return httpx.Response(200, json={"tokens": token_map[str(body["content"])]})
+        chat_reqs.append(body)
+        return httpx.Response(200, content=ok_sse)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = LocalLlamaClient(http, _llm_cfg())
+        await _chat(client, "1")
+        await _chat(client, "2")
+
+    assert tokenize_hits == 2
+    for req in chat_reqs:
+        if expected_bias is None:
+            assert "logit_bias" not in req
+        else:
+            assert req["logit_bias"] == expected_bias
+
+
+@pytest.mark.parametrize(
+    "make_resp",
+    [
+        lambda: httpx.Response(404, text="not found"),
+        lambda: httpx.Response(200, text="not json"),
+        lambda: httpx.Response(200, json={"unexpected": 1}),
+    ],
+)
+async def test_local_think_ban_permanent_failures_cache_empty(
+    make_resp: Callable[[], httpx.Response],
+) -> None:
+    ok_sse = _sse_bytes([_delta({"content": "ok"}), "[DONE]"])
+    tok_hits = 0
+    chat_reqs: list[JsonMap] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal tok_hits
+        if request.url.path == "/tokenize":
+            tok_hits += 1
+            return make_resp()
+        chat_reqs.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, content=ok_sse)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = LocalLlamaClient(http, _llm_cfg())
+        r1 = await _chat(client, "1")
+        r2 = await _chat(client, "2")
+
+    assert (r1.text, r2.text) == ("ok", "ok")
+    assert tok_hits == 1
+    assert all("logit_bias" not in req for req in chat_reqs)
+
+
+async def test_local_think_ban_transient_and_partial_failures_retry_until_recovery() -> None:
+    ok_sse = _sse_bytes([_delta({"content": "ok"}), "[DONE]"])
+    phase = 0
+    tok_hits = 0
+    chat_reqs: list[JsonMap] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal tok_hits
+        if request.url.path == "/tokenize":
+            tok_hits += 1
+            tag = json.loads(request.content.decode("utf-8"))["content"]
+            if phase == 0:
+                raise httpx.ConnectError("booting")
+            if phase == 1:
+                return (
+                    httpx.Response(200, json={"tokens": [201]})
+                    if tag == "<think>"
+                    else httpx.Response(503, text="loading model")
+                )
+            if phase == 2:
+                return (
+                    httpx.Response(200, json={"tokens": [201]})
+                    if tag == "<think>"
+                    else httpx.Response(408, text="timeout")
+                )
+            return httpx.Response(200, json={"tokens": [201 if tag == "<think>" else 202]})
+        chat_reqs.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, content=ok_sse)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = LocalLlamaClient(http, _llm_cfg())
+        await _chat(client, "1")
+        phase = 1
+        await _chat(client, "2")
+        phase = 2
+        await _chat(client, "3")
+        phase = 3
+        await _chat(client, "4")
+        await _chat(client, "5")
+
+    assert all("logit_bias" not in req for req in chat_reqs[:3])
+    assert chat_reqs[3]["logit_bias"] == [[201, False], [202, False]]
+    assert chat_reqs[4]["logit_bias"] == [[201, False], [202, False]]
+    assert tok_hits == 7
