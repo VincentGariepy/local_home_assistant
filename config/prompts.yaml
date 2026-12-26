@@ -29,33 +29,65 @@ greetings:
   neutral:
     - "Yes?"
     - "Yeah?"
+    - "Listening."
+    - "Go ahead."
+    - "Mm-hmm?"
+    - "Hey."
   sassy:
     - "What?"
     - "Yeah?"
+    - "Speak."
+    - "You rang?"
+    - "What now?"
+    - "Make it quick."
 
 tier3_fillers:
   neutral:
     - "Let me think carefully about that."
     - "Give me a moment to work through that."
+    - "Let me take a second on that."
+    - "Thinking that through now."
+    - "Hold on, let me work this out."
+    - "One moment while I think it over."
   sassy:
     - "Hold on, firing up the extra brain cells."
     - "Alright, give me a second to think this through."
+    - "Whoa, actual thinking required. Hang on."
+    - "Let me put the big brain on this."
+    - "Give me a second, this one takes effort."
+    - "Okay, shifting out of autopilot. One moment."
 
 tier4_fillers:
   neutral:
     - "Asking Gemini now."
     - "Checking with Gemini."
+    - "Let me ask Gemini for you."
+    - "Sending that to Gemini."
+    - "One moment, asking Gemini."
+    - "Let me check with Gemini."
   sassy:
     - "Fine, let me call in Gemini."
     - "Bringing in Gemini for this one."
+    - "Alright, outsourcing this to Gemini."
+    - "Calling in backup from Gemini."
+    - "Let me phone a friend named Gemini."
+    - "Passing the torch to Gemini, hang on."
 
 tool_fillers:
   neutral:
     - "Checking that now."
     - "One moment."
+    - "Let me look that up."
+    - "Just a second."
+    - "Pulling that up now."
+    - "Checking on that."
   sassy:
     - "On it, hang tight."
     - "Checking now, patience."
+    - "Hold your horses, looking it up."
+    - "Give me a second, doing the legwork."
+    - "Checking, checking, relax."
+    - "Alright, pulling that up for you."
 
 notices:
   gemini_offline: "Gemini is unreachable right now, so I will answer locally."
