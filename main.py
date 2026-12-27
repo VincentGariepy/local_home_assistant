@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+import signal
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import TracebackType
 from typing import Self
@@ -37,6 +39,7 @@ __all__ = [
     "parse_args",
     "run_console_cli",
     "run_stats_cli",
+    "run_voice_cli",
 ]
 
 type SMTPFactory = Callable[[str, int, float], SMTPClient]
@@ -47,6 +50,33 @@ _DEFAULT_PROMPTS = _REPO_ROOT / "config/prompts.yaml"
 _DEFAULT_COSTS = _REPO_ROOT / "config/model_costs.yaml"
 _BACKENDS: dict[str, BackendMode] = {"hybrid": "hybrid", "local": "local", "gemini": "gemini"}
 _TONES: dict[str, Tone] = {"neutral": "neutral", "sassy": "sassy"}
+
+
+def _anchor_path(raw: str, root: Path = _REPO_ROOT) -> str:
+    path = Path(raw)
+    return raw if path.is_absolute() else str(root / path)
+
+
+def _anchor_config_paths(cfg: AppConfig, root: Path = _REPO_ROOT) -> AppConfig:
+    audio_cfg = replace(
+        cfg.audio,
+        alarm_sound_path=_anchor_path(cfg.audio.alarm_sound_path, root),
+        fillers_dir=_anchor_path(cfg.audio.fillers_dir, root),
+    )
+    wake_cfg = replace(
+        cfg.wake_words,
+        models_dir=_anchor_path(cfg.wake_words.models_dir, root),
+        entries=tuple(
+            replace(entry, model_path=_anchor_path(entry.model_path, root))
+            for entry in cfg.wake_words.entries
+        ),
+    )
+    telemetry_cfg = replace(
+        cfg.telemetry,
+        logs_dir=_anchor_path(cfg.telemetry.logs_dir, root),
+        tmpfs_dir=_anchor_path(cfg.telemetry.tmpfs_dir, root),
+    )
+    return replace(cfg, audio=audio_cfg, wake_words=wake_cfg, telemetry=telemetry_cfg)
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,7 +142,7 @@ def parse_args(argv: Sequence[str] | None = None) -> CliArgs:
     parser.add_argument("--dev", action="store_true", help="Use dev_ telemetry and log files")
     parser.add_argument("--debug", action="store_true", help="Enable DEBUG logging")
     parser.add_argument("--backend", choices=tuple(_BACKENDS), default="hybrid")
-    parser.add_argument("--tone", choices=tuple(_TONES), default="neutral")
+    parser.add_argument("--tone", choices=tuple(_TONES), default=None)
     parser.add_argument("--session-id", default="local")
     parser.add_argument("--config", type=Path, default=_DEFAULT_CONFIG)
     parser.add_argument("--prompts", type=Path, default=_DEFAULT_PROMPTS)
@@ -143,6 +173,8 @@ def parse_args(argv: Sequence[str] | None = None) -> CliArgs:
             parser.error(str(exc))
     if not session_id:
         parser.error("--session-id must be non-empty.")
+    if ns.tone is not None and not ns.text_mode:
+        parser.error("--tone requires --text (voice mode selects tone from the wake word).")
 
     return CliArgs(
         text_mode=bool(ns.text_mode),
@@ -154,7 +186,7 @@ def parse_args(argv: Sequence[str] | None = None) -> CliArgs:
         dev=dev,
         debug=bool(ns.debug),
         backend=_BACKENDS[str(ns.backend)],
-        tone=_TONES[str(ns.tone)],
+        tone=_TONES[str(ns.tone)] if ns.tone is not None else "neutral",
         session_id=session_id,
         config_path=Path(str(ns.config)),
         prompts_path=Path(str(ns.prompts)),
@@ -246,6 +278,7 @@ def run_stats_cli(
     output_fn: OutputFn = write_stdout,
     smtp_factory: SMTPFactory | None = None,
 ) -> int:
+    cfg = _anchor_config_paths(cfg)
     title, body = _build_stats_report(
         cfg,
         costs,
@@ -277,6 +310,55 @@ def run_stats_cli(
     return 0
 
 
+@contextmanager
+def _signal_stop_event(loop: asyncio.AbstractEventLoop) -> Iterator[asyncio.Event]:
+    stop_event = asyncio.Event()
+    installed: list[signal.Signals] = []
+    # Loop signal handlers fail in non-main threads or on unsupported event loops.
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with suppress(NotImplementedError, RuntimeError, ValueError):
+            loop.add_signal_handler(sig, stop_event.set)
+            installed.append(sig)
+    try:
+        yield stop_event
+    finally:
+        for sig in installed:
+            with suppress(NotImplementedError, RuntimeError, ValueError):
+                loop.remove_signal_handler(sig)
+
+
+async def _warmup_local_prefix(
+    engine: AssistantEngine,
+    cfg: AppConfig,
+    backend: BackendMode,
+    out: OutputFn,
+    *,
+    stop_event: asyncio.Event | None = None,
+) -> None:
+    if stop_event is None:
+        prefix_tok = await engine.warmup_prefix_tokens()
+    else:
+        if stop_event.is_set():
+            return
+        warmup_task = asyncio.create_task(engine.warmup_prefix_tokens())
+        stop_task = asyncio.create_task(stop_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (warmup_task, stop_task),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if stop_task in done or stop_event.is_set():
+                return
+            prefix_tok = warmup_task.result()
+        finally:
+            for task in (warmup_task, stop_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(warmup_task, stop_task, return_exceptions=True)
+    if prefix_tok is None and backend != "gemini":
+        out(f"[warning] Local llama-server at {cfg.llm.base_url} is not reachable yet.\n")
+
+
 async def run_console_cli(
     args: CliArgs,
     cfg: AppConfig,
@@ -287,6 +369,7 @@ async def run_console_cli(
     output_fn: OutputFn | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> int:
+    cfg = _anchor_config_paths(cfg)
     out = write_stdout if output_fn is None else output_fn
     addresses = config.load_addresses(cfg.addresses)
     async with build_runtime(
@@ -296,9 +379,7 @@ async def run_console_cli(
         dev=args.dev,
         http_client=http_client,
     ) as rt:
-        prefix_tok = await rt.engine.warmup_prefix_tokens()
-        if prefix_tok is None and args.backend != "gemini":
-            out(f"[warning] Local llama-server at {cfg.llm.base_url} is not reachable yet.\n")
+        await _warmup_local_prefix(rt.engine, cfg, args.backend, out)
 
         def render_stats() -> str:
             rt.telemetry.flush()
@@ -319,6 +400,84 @@ async def run_console_cli(
         return 0
 
 
+async def run_voice_cli(
+    args: CliArgs,
+    cfg: AppConfig,
+    prompts: PromptsConfig,
+    *,
+    output_fn: OutputFn | None = None,
+    http_client: httpx.AsyncClient | None = None,
+) -> int:
+    cfg = _anchor_config_paths(cfg)
+    out = write_stdout if output_fn is None else output_fn
+    loop = asyncio.get_running_loop()
+
+    with _signal_stop_event(loop) as stop_event:
+        # Load ONNX-backed modules before other audio/transport imports on Pi 5.
+        from audio.stt import MoonshineSTT
+        from audio.tts import DEFAULT_KOKORO_DIR, create_tts_engine
+        from audio.wake_word import WakeWordDetector
+
+        # isort: split
+        from audio.device import AudioDevice
+        from audio.output import AudioOutputArbitrator
+        from transports.voice import VoiceTransport
+        from transports.voice_io import VoiceIO
+        from transports.voice_support import FillerPlayer, SystemdNotifier
+
+        addresses = config.load_addresses(cfg.addresses)
+        async with build_runtime(
+            cfg,
+            prompts,
+            addresses,
+            dev=args.dev,
+            http_client=http_client,
+        ) as rt:
+            with MoonshineSTT(cfg.stt) as stt:
+                kokoro_dir = _REPO_ROOT / DEFAULT_KOKORO_DIR if cfg.tts.engine == "kokoro" else None
+                tts = create_tts_engine(cfg.tts, kokoro_dir=kokoro_dir)
+                wake_detector = WakeWordDetector(cfg.wake_words)
+
+                # Yield so pending loop signal callbacks fire before blocking TTS warmup starts.
+                await asyncio.sleep(0)
+                if stop_event.is_set():
+                    return 0
+                await asyncio.to_thread(tts.warmup)
+                if stop_event.is_set():
+                    return 0
+                await _warmup_local_prefix(
+                    rt.engine, cfg, args.backend, out, stop_event=stop_event
+                )
+                if stop_event.is_set():
+                    return 0
+
+                with AudioDevice(cfg.audio) as device:
+                    arbitrator = AudioOutputArbitrator(device)
+                    voice_io = VoiceIO(cfg, device, arbitrator, wake_detector, stt, tts)
+                    fillers = FillerPlayer(
+                        arbitrator,
+                        tts,
+                        prompts,
+                        Path(cfg.audio.fillers_dir),
+                        max_clause_chars=cfg.tts.max_clause_chars,
+                    )
+                    notifier = SystemdNotifier()
+                    transport = VoiceTransport(
+                        cfg,
+                        rt.engine,
+                        rt.timers,
+                        voice_io,
+                        fillers,
+                        arbitrator,
+                        notifier,
+                        session_id=args.session_id,
+                        backend=args.backend,
+                    )
+                    await transport.run(stop_event=stop_event)
+                    # Check health before AudioDevice.__exit__() marks the device stopped.
+                    return 0 if voice_io.is_healthy else 1
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -329,7 +488,7 @@ def main(
     if dotenv_path is not None:
         load_dotenv(dotenv_path, override=False)
     args = parse_args(argv)
-    cfg = config.load_config(args.config_path)
+    cfg = _anchor_config_paths(config.load_config(args.config_path))
     logger = configure_logging(
         logs_dir=Path(cfg.telemetry.logs_dir),
         debug=args.debug,
@@ -359,17 +518,15 @@ def main(
                 smtp_factory=smtp_factory,
             )
 
-        if args.text_mode:
-            prompts = config.load_prompts(args.prompts_path)
-            costs = reporting.load_model_costs(args.costs_path)
-            try:
+        prompts = config.load_prompts(args.prompts_path)
+        try:
+            if args.text_mode:
+                costs = reporting.load_model_costs(args.costs_path)
                 return asyncio.run(run_console_cli(args, cfg, prompts, costs, output_fn=output_fn))
-            except KeyboardInterrupt:
-                output_fn("\n")
-                return 0
-
-        output_fn("Voice mode is not wired yet. Run with --text for interactive console chat.\n")
-        return 2
+            return asyncio.run(run_voice_cli(args, cfg, prompts, output_fn=output_fn))
+        except KeyboardInterrupt:
+            output_fn("\n")
+            return 0
     finally:
         for handler in list(logger.handlers):
             logger.removeHandler(handler)

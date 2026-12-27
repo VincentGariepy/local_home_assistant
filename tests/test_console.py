@@ -15,14 +15,22 @@ import httpx
 import pytest
 import yaml
 
-from core.config import AddressesConfig, AppConfig, TelemetryConfig, load_config, load_prompts
+import main as main_mod
+from core.config import (
+    AddressesConfig,
+    AppConfig,
+    PromptsConfig,
+    TelemetryConfig,
+    load_config,
+    load_prompts,
+)
 from core.reporting import GMAIL_PASSWORD_ENV, load_model_costs
 from core.session import TurnRecord
 from core.telemetry import LOGGER_NAME, TurnTelemetry
-from main import RuntimeBundle, build_runtime, main, parse_args, run_console_cli
+from main import CliArgs, RuntimeBundle, build_runtime, main, parse_args, run_console_cli
 from tools.registry import JsonMap
 from tools.timer_tool import TimerManager
-from transports.console import ConsoleTransport, _StdinReader
+from transports.console import ConsoleTransport, OutputFn, _StdinReader
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _EXPECTED_TOOLS = frozenset({
@@ -329,7 +337,7 @@ def test_cli_stats_date_filter_and_email(
     assert "assistant_dev_stats_report.txt" in sent[0]
 
 
-def test_cli_monthly_email_and_voice_stub_teardown(
+def test_cli_monthly_email_and_voice_dispatch_teardown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     settings_path = _write_settings_yaml(tmp_path)
@@ -357,7 +365,27 @@ def test_cli_monthly_email_and_voice_stub_teardown(
     assert "already sent" in monthly_out[1]
     assert len(sent) == 1
 
+    voice_calls: list[tuple[CliArgs, AppConfig, PromptsConfig]] = []
+
+    async def fake_run_voice_cli(
+        args: CliArgs,
+        cfg: AppConfig,
+        prompts: PromptsConfig,
+        *,
+        output_fn: OutputFn | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> int:
+        assert http_client is None
+        voice_calls.append((args, cfg, prompts))
+        if output_fn is not None:
+            output_fn("voice-started\n")
+        return 0
+
+    monkeypatch.setattr(main_mod, "run_voice_cli", fake_run_voice_cli)
     voice_out: list[str] = []
-    assert main(["--config", str(settings_path)], output_fn=voice_out.append, dotenv_path=None) == 2
-    assert "--text" in "".join(voice_out)
+    assert main(["--config", str(settings_path)], output_fn=voice_out.append, dotenv_path=None) == 0
+    assert len(voice_calls) == 1
+    assert voice_calls[0][0].text_mode is False
+    assert Path(voice_calls[0][1].audio.fillers_dir).is_absolute()
+    assert voice_out == ["voice-started\n"]
     assert logging.getLogger(LOGGER_NAME).handlers == []
