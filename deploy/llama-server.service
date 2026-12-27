@@ -1,0 +1,18 @@
+[Unit]
+Description=Local Home Assistant llama.cpp Inference Server (LFM3-1.7B)
+After=local-fs.target
+
+[Service]
+Type=simple
+User=vgariepy
+WorkingDirectory=/home/vgariepy/source/local_home_assistant
+ExecStart=/home/vgariepy/source/local_home_assistant/vendor/llama.cpp/build/bin/llama-server -m /home/vgariepy/source/local_home_assistant/models/llm/LFM3-1.7B-Q8_0.gguf --host 127.0.0.1 --port 8080 -c 4096 -np 1 -t 3 -fa on -ctk q8_0 -ctv q8_0 --jinja --reasoning-format auto
+# Block dependent units until the GGUF model finishes loading and /health returns HTTP 200.
+ExecStartPost=/bin/sh -c 'for i in $$(seq 1 110); do kill -0 "$$MAINPID" 2>/dev/null || { echo "llama-server exited before becoming healthy" >&2; exit 1; }; code=$$(curl -sS -o /dev/null -w "%%{http_code}" --max-time 2 http://127.0.0.1:8080/health 2>/dev/null || true); [ "$$code" = "200" ] && exit 0; sleep 1; done; echo "llama-server health check timed out" >&2; exit 1'
+OOMScoreAdjust=-500
+Restart=on-failure
+RestartSec=3
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,21 @@
+[Unit]
+Description=Local Home Assistant Voice Service
+Wants=llama-server.service
+After=llama-server.service network-online.target sound.target
+
+[Service]
+Type=notify
+WatchdogSec=30
+TimeoutStartSec=90
+User=vgariepy
+SupplementaryGroups=audio
+WorkingDirectory=/home/vgariepy/source/local_home_assistant
+EnvironmentFile=-/home/vgariepy/source/local_home_assistant/.env
+Environment=HF_HUB_OFFLINE=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/vgariepy/source/local_home_assistant/.venv/bin/python main.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

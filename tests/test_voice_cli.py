@@ -31,7 +31,7 @@ from core.engine import BackendMode
 from main import (
     CliArgs,
     RuntimeBundle,
-    _anchor_config_paths,
+    anchor_config_paths,
     build_runtime,
     main,
     parse_args,
@@ -51,7 +51,7 @@ def _cfg_in_tmp(tmp_path: Path, *, tts_engine: Literal["ptts", "kokoro"] = "ptts
     tts = base.tts
     if tts_engine == "kokoro":
         tts = replace(tts, engine="kokoro", voices={"neutral": "0", "sassy": "1"})
-    return _anchor_config_paths(replace(base, telemetry=tel, tts=tts))
+    return anchor_config_paths(replace(base, telemetry=tel, tts=tts))
 
 
 class _TrackedRuntimeBundle(RuntimeBundle):
@@ -231,7 +231,7 @@ def test_anchor_config_paths_relative_and_absolute(tmp_path: Path) -> None:
         cfg_mod.load_config().telemetry, tmpfs_dir="tmpfs_rel"
     ))
     root = tmp_path / "repo"
-    anchored = _anchor_config_paths(cfg, root=root)
+    anchored = anchor_config_paths(cfg, root=root)
 
     assert anchored.audio.alarm_sound_path == str(root / cfg.audio.alarm_sound_path)
     assert anchored.audio.fillers_dir == str(root / cfg.audio.fillers_dir)
@@ -258,7 +258,7 @@ def test_anchor_config_paths_relative_and_absolute(tmp_path: Path) -> None:
         telemetry=replace(cfg.telemetry, logs_dir=abs_logs, tmpfs_dir=abs_tmpfs),
     )
     other_root = tmp_path / "other"
-    reanchored = _anchor_config_paths(mixed, root=other_root)
+    reanchored = anchor_config_paths(mixed, root=other_root)
     assert reanchored.audio.alarm_sound_path == abs_alarm
     assert reanchored.audio.fillers_dir == abs_fillers
     assert reanchored.wake_words.models_dir == abs_models

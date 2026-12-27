@@ -1,0 +1,15 @@
+[Unit]
+Description=Local Home Assistant Monthly Telemetry Email Report
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=30m
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+User=vgariepy
+WorkingDirectory=/home/vgariepy/source/local_home_assistant
+EnvironmentFile=-/home/vgariepy/source/local_home_assistant/.env
+ExecStart=/home/vgariepy/source/local_home_assistant/.venv/bin/python main.py --monthly-email
+Restart=on-failure
+RestartSec=5m

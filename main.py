@@ -34,6 +34,7 @@ __all__ = [
     "CliArgs",
     "RuntimeBundle",
     "SMTPFactory",
+    "anchor_config_paths",
     "build_runtime",
     "main",
     "parse_args",
@@ -57,7 +58,7 @@ def _anchor_path(raw: str, root: Path = _REPO_ROOT) -> str:
     return raw if path.is_absolute() else str(root / path)
 
 
-def _anchor_config_paths(cfg: AppConfig, root: Path = _REPO_ROOT) -> AppConfig:
+def anchor_config_paths(cfg: AppConfig, root: Path = _REPO_ROOT) -> AppConfig:
     audio_cfg = replace(
         cfg.audio,
         alarm_sound_path=_anchor_path(cfg.audio.alarm_sound_path, root),
@@ -278,7 +279,7 @@ def run_stats_cli(
     output_fn: OutputFn = write_stdout,
     smtp_factory: SMTPFactory | None = None,
 ) -> int:
-    cfg = _anchor_config_paths(cfg)
+    cfg = anchor_config_paths(cfg)
     title, body = _build_stats_report(
         cfg,
         costs,
@@ -369,7 +370,7 @@ async def run_console_cli(
     output_fn: OutputFn | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> int:
-    cfg = _anchor_config_paths(cfg)
+    cfg = anchor_config_paths(cfg)
     out = write_stdout if output_fn is None else output_fn
     addresses = config.load_addresses(cfg.addresses)
     async with build_runtime(
@@ -408,7 +409,7 @@ async def run_voice_cli(
     output_fn: OutputFn | None = None,
     http_client: httpx.AsyncClient | None = None,
 ) -> int:
-    cfg = _anchor_config_paths(cfg)
+    cfg = anchor_config_paths(cfg)
     out = write_stdout if output_fn is None else output_fn
     loop = asyncio.get_running_loop()
 
@@ -488,7 +489,7 @@ def main(
     if dotenv_path is not None:
         load_dotenv(dotenv_path, override=False)
     args = parse_args(argv)
-    cfg = _anchor_config_paths(config.load_config(args.config_path))
+    cfg = anchor_config_paths(config.load_config(args.config_path))
     logger = configure_logging(
         logs_dir=Path(cfg.telemetry.logs_dir),
         debug=args.debug,
