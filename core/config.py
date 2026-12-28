@@ -20,6 +20,7 @@ TTSEngineName = Literal["ptts", "kokoro", "piper"]
 SearchProvider = Literal["brave"]
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
+WEB_SESSION_ID_RE = re.compile(r"\A[A-Za-z0-9_.:-]{1,64}\Z")
 
 
 class _DataclassInstance(Protocol):
@@ -257,6 +258,35 @@ class AddressesSettingsConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class WebConfig:
+    enabled: bool
+    host: str
+    port: int
+    session_id: str
+    max_message_chars: int
+
+    def __post_init__(self) -> None:
+        _check(isinstance(self.enabled, bool), "enabled must be a bool")
+        _req_non_empty(host=self.host, session_id=self.session_id)
+        _check(
+            WEB_SESSION_ID_RE.match(self.session_id) is not None,
+            f"session_id must match [A-Za-z0-9_.:-]{{1,64}}, got {self.session_id!r}",
+        )
+        _check(
+            not isinstance(self.port, bool)
+            and isinstance(self.port, int)
+            and 1 <= self.port <= 65535,
+            f"port must be an int in [1, 65535], got {self.port!r}",
+        )
+        _check(
+            not isinstance(self.max_message_chars, bool)
+            and isinstance(self.max_message_chars, int)
+            and self.max_message_chars > 0,
+            f"max_message_chars must be an int > 0, got {self.max_message_chars!r}",
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class AppConfig:
     audio: AudioConfig
     wake_words: WakeWordsConfig
@@ -268,6 +298,7 @@ class AppConfig:
     search: SearchConfig
     telemetry: TelemetryConfig
     addresses: AddressesSettingsConfig
+    web: WebConfig
 
     def __post_init__(self) -> None:
         max_gen = max(self.llm.tier2_max_tokens, self.llm.tier3_max_tokens)
@@ -393,6 +424,10 @@ def _coerce_value(label: str, value: object, expected: object) -> object:
                 for k, v in raw_map.items()
             }
         )
+    if expected is bool:
+        if not isinstance(value, bool):
+            raise TypeError(f"{label} must be a bool")
+        return value
     if expected is str:
         if not isinstance(value, str):
             raise TypeError(f"{label} must be a str")

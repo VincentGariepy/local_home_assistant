@@ -36,7 +36,7 @@ _DEFAULT_THERMAL = Path("/sys/class/thermal/thermal_zone0/temp")
 _DEFAULT_THROTTLED = Path("/sys/devices/platform/soc/soc:firmware/get_throttled")
 _DEFAULT_HWMON_ROOT = Path("/sys/class/hwmon")
 
-type TurnSource = Literal["voice", "console", "discord"]
+type TurnSource = Literal["voice", "console", "web", "discord"]
 type RouteTaken = Literal[
     "local_balanced",
     "local_quality",
@@ -48,6 +48,7 @@ type RouteTaken = Literal[
 _TURN_SOURCES: dict[str, TurnSource] = {
     "voice": "voice",
     "console": "console",
+    "web": "web",
     "discord": "discord",
 }
 _TONES: dict[str, Tone] = {"neutral": "neutral", "sassy": "sassy"}

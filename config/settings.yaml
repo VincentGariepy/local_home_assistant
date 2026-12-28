@@ -91,3 +91,10 @@ addresses:
   env_suffix: "_ADDRESS"
   shared_aliases:
     gilles_address: "chantal_address"
+
+web:
+  enabled: true
+  host: "127.0.0.1"
+  port: 8090
+  session_id: "web"
+  max_message_chars: 4000

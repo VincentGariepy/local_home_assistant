@@ -12,6 +12,7 @@ from core.config import (
     AddressesSettingsConfig,
     AppConfig,
     WakeWordEntry,
+    WebConfig,
     load_addresses,
     load_config,
     load_prompts,
@@ -44,6 +45,16 @@ class TestConfigLoading(unittest.TestCase):
             ("GOOGLE_API_", "_ADDRESS"),
         )
         self.assertEqual(dict(cfg.addresses.shared_aliases), {"gilles_address": "chantal_address"})
+        self.assertEqual(
+            cfg.web,
+            WebConfig(
+                enabled=True,
+                host="127.0.0.1",
+                port=8090,
+                session_id="web",
+                max_message_chars=4000,
+            ),
+        )
 
         prompts = load_prompts()
         self.assertIn("Quebec", prompts.system_prompt("neutral"))
@@ -116,6 +127,8 @@ class TestConfigValidation(unittest.TestCase):
         cases: tuple[tuple[str, str, type[Exception]], ...] = (
             ("missing", "audio: {}\n", KeyError),
             ("bool", base.replace("channels: 2", "channels: true"), TypeError),
+            ("web_enabled_str", base.replace("enabled: true", 'enabled: "true"'), TypeError),
+            ("web_port_bool", base.replace("port: 8090", "port: true"), TypeError),
             ("nan", re.sub(r"temperature: [\d.]+", "temperature: .nan", base, count=1), ValueError),
             ("top_extra", base + "\nextra_section: {}\n", ValueError),
             ("nested_extra", base.replace("max_results: 3", "max_results: 3\n  x: 1"), ValueError),
@@ -154,6 +167,15 @@ class TestConfigValidation(unittest.TestCase):
             ("addr_prefix", lambda: AddressesSettingsConfig("  ", "_ADDRESS")),
             ("addr_alias", lambda: AddressesSettingsConfig("P_", "_S", {"a": "  "})),
             ("addr_empty", lambda: AddressesConfig(locations={"home": "  "})),
+            ("web_host", lambda: replace(cfg.web, host="  ")),
+            ("web_sid", lambda: replace(cfg.web, session_id="  ")),
+            ("web_sid_chars", lambda: replace(cfg.web, session_id="bad id!")),
+            ("web_sid_long", lambda: replace(cfg.web, session_id="a" * 65)),
+            ("web_port_low", lambda: replace(cfg.web, port=0)),
+            ("web_port_high", lambda: replace(cfg.web, port=65536)),
+            ("web_port_bool", lambda: replace(cfg.web, port=True)),
+            ("web_chars_zero", lambda: replace(cfg.web, max_message_chars=0)),
+            ("web_chars_bool", lambda: replace(cfg.web, max_message_chars=True)),
         ]
         for label, build in builders:
             with self.subTest(invariant=label), self.assertRaises(ValueError):
