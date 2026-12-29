@@ -60,8 +60,13 @@ Offline-first voice assistant for **Raspberry Pi 5 (4 GB RAM, Debian 13 aarch64,
 ## CLI Usage
 
 ```bash
-# Voice daemon mode (ReSpeaker Lite + wake words + Moonshine + TTS)
+# Voice daemon mode (ReSpeaker Lite + wake words + Moonshine + TTS; co-hosts Web UI on 127.0.0.1:8090)
 .venv/bin/python main.py
+# Voice daemon without co-hosted Web UI:
+.venv/bin/python main.py --no-web
+
+# Standalone mobile web UI (no audio hardware required)
+.venv/bin/python main.py --web --tone neutral --backend hybrid
 
 # Interactive console chat (supports /tone, /backend, /stats, /reset, /help, /quit)
 .venv/bin/python main.py --text --tone neutral --backend hybrid --dev
@@ -76,7 +81,9 @@ Offline-first voice assistant for **Raspberry Pi 5 (4 GB RAM, Debian 13 aarch64,
 
 Key flags:
 - `--text` (`--no_audio`): run interactive console transport instead of voice.
-- `--tone {neutral,sassy}`: persona tone for `--text` mode (voice mode picks tone from the wake word).
+- `--web`: run standalone mobile web UI server (`config/settings.yaml` `web:` section).
+- `--no-web`: disable the co-hosted web UI when running in voice mode.
+- `--tone {neutral,sassy}`: persona tone for `--text` or `--web` mode (voice mode picks tone from the wake word).
 - `--backend {hybrid,local,gemini}`: routing override (default `hybrid`).
 - `--dev`: write logs and telemetry to `logs/dev_*` so tests do not pollute production metrics.
 - `--debug`: enable verbose `DEBUG` logging.
@@ -90,6 +97,29 @@ In `hybrid` mode (`core/routing.py`):
 - **Cloud Escalation (Tier 4):** lead or trail with *"ask Gemini ..."* or *"use Gemini ..."* to route to `gemini-helium` (falls back to local if offline).
 - **Gemini Replay:** say *"ask Gemini instead"*, *"try Gemini instead"*, *"ask Gemini that instead"*, or *"use Gemini for that"* to re-run the previous non-mutating turn on Gemini.
 - **Stop / Cancel:** say *"stop"*, *"shut up"*, *"be quiet"*, or *"quiet"* to cancel and end the session.
+
+## Mobile Web UI & Tailscale iOS Setup
+
+The zero-build mobile PWA (`transports/web_ui/`) runs standalone (`main.py --web`) or co-hosted with voice mode (`web.enabled: true` in `config/settings.yaml`, default `127.0.0.1:8090`; disable per run with `--no-web`).
+
+Expose the loopback server privately to your phone over HTTPS with **Tailscale Serve**:
+
+```bash
+curl -fsSL https://tailscale.com/install.sh | sh
+sudo tailscale up
+sudo tailscale serve --bg 8090
+```
+
+> **Security warning:** **NEVER** use `tailscale funnel`. Funnel exposes the unauthenticated local assistant UI to the public internet, whereas `tailscale serve` restricts access strictly to devices on your private tailnet.
+
+**Zero-battery-drain iOS Shortcut setup:**
+1. Pick a dedicated secondary iOS browser (e.g., Firefox or Brave) solely for the assistant UI.
+2. Create an Apple Shortcut (e.g., **Home Assistant**) added to your Home Screen:
+   - **Tailscale → Connect**
+   - **Open URL** `https://<pi-hostname>.<tailnet>.ts.net` in your dedicated secondary browser.
+3. Add a **Shortcuts → Automation → Personal Automation** (*Run Immediately*, *Notify When Run: Off*):
+   - Trigger: **App → When [Dedicated Browser] Is Closed**
+   - Action: **Tailscale → Disconnect** (prevents background VPN battery drain).
 
 ## systemd Deployment
 

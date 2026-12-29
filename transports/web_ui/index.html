@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Assistant">
+  <meta name="theme-color" content="#0d1117">
+  <title>Local Home Assistant</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="apple-touch-icon" href="/icon.svg">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-row">
+      <h1 class="title">Assistant</h1>
+      <div class="actions">
+        <button id="timers-btn" class="btn" type="button">
+          Timers<span id="timer-badge" class="badge" hidden>0</span>
+        </button>
+        <button id="stats-btn" class="btn" type="button">Stats</button>
+        <button id="reset-btn" class="btn btn-subtle" type="button">Reset</button>
+      </div>
+    </div>
+    <div class="controls">
+      <button
+        id="tone-btn"
+        class="btn btn-toggle"
+        type="button"
+        aria-label="Toggle tone"
+        aria-pressed="false"
+      >
+        Neutral
+      </button>
+      <select id="backend-select" class="select" aria-label="Backend mode">
+        <option value="hybrid">Hybrid</option>
+        <option value="local">Local</option>
+        <option value="gemini">Gemini</option>
+      </select>
+    </div>
+  </header>
+
+  <main id="messages" class="messages" aria-live="polite"></main>
+
+  <form id="composer" class="composer">
+    <textarea
+      id="prompt-input"
+      class="input"
+      rows="1"
+      placeholder="Ask anything..."
+      aria-label="Message"
+      enterkeyhint="send"
+      autocomplete="off"
+    ></textarea>
+    <button id="send-btn" class="btn btn-primary" type="submit">Send</button>
+  </form>
+
+  <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+  <aside id="drawer" class="drawer" hidden aria-hidden="true">
+    <div class="drawer-header">
+      <h2 id="drawer-title" class="drawer-title"></h2>
+      <button id="drawer-close" class="btn btn-subtle" type="button" aria-label="Close">
+        Close
+      </button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

@@ -51,7 +51,9 @@ def _cfg_in_tmp(tmp_path: Path, *, tts_engine: Literal["ptts", "kokoro"] = "ptts
     tts = base.tts
     if tts_engine == "kokoro":
         tts = replace(tts, engine="kokoro", voices={"neutral": "0", "sassy": "1"})
-    return anchor_config_paths(replace(base, telemetry=tel, tts=tts))
+    return anchor_config_paths(
+        replace(base, telemetry=tel, tts=tts, web=replace(base.web, enabled=False))
+    )
 
 
 class _TrackedRuntimeBundle(RuntimeBundle):
@@ -281,8 +283,8 @@ def test_main_import_lazy_audio_isolation(tmp_path: Path) -> None:
     script = (
         "import json, sys, main\n"
         "forbidden = (\n"
-        "    'audio', 'onnxruntime', 'pyaudio', 'soxr', 'moonshine_voice',\n"
-        "    'sherpa_onnx', 'ptts', 'openwakeword', 'transports.voice',\n"
+        "    'aiohttp', 'audio', 'onnxruntime', 'pyaudio', 'soxr', 'moonshine_voice',\n"
+        "    'sherpa_onnx', 'ptts', 'openwakeword', 'transports.voice', 'transports.web',\n"
         ")\n"
         "loaded = sorted(\n"
         "    m for m in sys.modules\n"

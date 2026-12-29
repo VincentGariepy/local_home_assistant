@@ -14,7 +14,7 @@ import httpx
 from dotenv import load_dotenv
 
 from core import config, reporting
-from core.config import AddressesConfig, AppConfig, PromptsConfig, Tone
+from core.config import WEB_SESSION_ID_RE, AddressesConfig, AppConfig, PromptsConfig, Tone
 from core.engine import AssistantEngine, BackendMode
 from core.llm_client import GeminiClient, LocalLlamaClient
 from core.logging_config import configure_logging
@@ -31,6 +31,7 @@ from tools.weather_tools import WeatherClient
 from transports.console import AsyncInputFn, ConsoleTransport, OutputFn, write_stdout
 
 __all__ = [
+    "DEFAULT_WEB_UI_DIR",
     "CliArgs",
     "RuntimeBundle",
     "SMTPFactory",
@@ -41,11 +42,13 @@ __all__ = [
     "run_console_cli",
     "run_stats_cli",
     "run_voice_cli",
+    "run_web_cli",
 ]
 
 type SMTPFactory = Callable[[str, int, float], SMTPClient]
 
 _REPO_ROOT = Path(__file__).resolve().parent
+DEFAULT_WEB_UI_DIR = _REPO_ROOT / "transports/web_ui"
 _DEFAULT_CONFIG = _REPO_ROOT / "config/settings.yaml"
 _DEFAULT_PROMPTS = _REPO_ROOT / "config/prompts.yaml"
 _DEFAULT_COSTS = _REPO_ROOT / "config/model_costs.yaml"
@@ -83,6 +86,8 @@ def anchor_config_paths(cfg: AppConfig, root: Path = _REPO_ROOT) -> AppConfig:
 @dataclass(frozen=True, slots=True)
 class CliArgs:
     text_mode: bool
+    web_mode: bool
+    no_web: bool
     stats: bool
     from_date: str | None
     to_date: str | None
@@ -92,7 +97,7 @@ class CliArgs:
     debug: bool
     backend: BackendMode
     tone: Tone
-    session_id: str
+    session_id: str | None
     config_path: Path
     prompts_path: Path
     costs_path: Path
@@ -135,8 +140,19 @@ def parse_args(argv: Sequence[str] | None = None) -> CliArgs:
         action="store_true",
         help="Run interactive console chat",
     )
+    mode.add_argument(
+        "--web",
+        dest="web_mode",
+        action="store_true",
+        help="Run standalone mobile web UI server",
+    )
     mode.add_argument("--stats", action="store_true", help="Print telemetry and cost statistics")
     mode.add_argument("--monthly-email", action="store_true", help="Send monthly report if due")
+    parser.add_argument(
+        "--no-web",
+        action="store_true",
+        help="Disable co-hosted web UI in voice mode",
+    )
     parser.add_argument("--from-date", default=None, help="Filter stats from ISO date/timestamp")
     parser.add_argument("--to-date", default=None, help="Filter stats before ISO date/timestamp")
     parser.add_argument("--email", action="store_true", help="Email the --stats report")
@@ -144,20 +160,25 @@ def parse_args(argv: Sequence[str] | None = None) -> CliArgs:
     parser.add_argument("--debug", action="store_true", help="Enable DEBUG logging")
     parser.add_argument("--backend", choices=tuple(_BACKENDS), default="hybrid")
     parser.add_argument("--tone", choices=tuple(_TONES), default=None)
-    parser.add_argument("--session-id", default="local")
+    parser.add_argument("--session-id", default=None)
     parser.add_argument("--config", type=Path, default=_DEFAULT_CONFIG)
     parser.add_argument("--prompts", type=Path, default=_DEFAULT_PROMPTS)
     parser.add_argument("--costs", type=Path, default=_DEFAULT_COSTS)
 
     ns = parser.parse_args(list(argv) if argv is not None else None)
+    text_mode = bool(ns.text_mode)
+    web_mode = bool(ns.web_mode)
+    no_web = bool(ns.no_web)
     stats = bool(ns.stats)
     email = bool(ns.email)
     monthly_email = bool(ns.monthly_email)
     dev = bool(ns.dev)
     from_date = str(ns.from_date) if ns.from_date is not None else None
     to_date = str(ns.to_date) if ns.to_date is not None else None
-    session_id = str(ns.session_id).strip()
+    raw_session_id = str(ns.session_id) if ns.session_id is not None else None
 
+    if no_web and (web_mode or text_mode or stats or monthly_email):
+        parser.error("--no-web only applies to voice mode.")
     if email and not stats:
         parser.error("--email requires --stats.")
     if monthly_email and dev:
@@ -172,13 +193,23 @@ def parse_args(argv: Sequence[str] | None = None) -> CliArgs:
             reporting.filter_by_date(empty, get_timestamp=str, from_date=from_date, to_date=to_date)
         except ValueError as exc:
             parser.error(str(exc))
-    if not session_id:
-        parser.error("--session-id must be non-empty.")
-    if ns.tone is not None and not ns.text_mode:
-        parser.error("--tone requires --text (voice mode selects tone from the wake word).")
+    if raw_session_id is not None:
+        if not raw_session_id.strip():
+            parser.error("--session-id must be non-empty.")
+        if web_mode and WEB_SESSION_ID_RE.match(raw_session_id) is None:
+            parser.error("--session-id must match [A-Za-z0-9_.:-]{1,64}.")
+        session_id: str | None = raw_session_id if web_mode else raw_session_id.strip()
+    else:
+        session_id = None if web_mode else "local"
+    if ns.tone is not None and not (text_mode or web_mode):
+        parser.error(
+            "--tone requires --text or --web (voice mode selects tone from the wake word)."
+        )
 
     return CliArgs(
-        text_mode=bool(ns.text_mode),
+        text_mode=text_mode,
+        web_mode=web_mode,
+        no_web=no_web,
         stats=stats,
         from_date=from_date,
         to_date=to_date,
@@ -360,6 +391,21 @@ async def _warmup_local_prefix(
         out(f"[warning] Local llama-server at {cfg.llm.base_url} is not reachable yet.\n")
 
 
+def _make_stats_renderer(
+    rt: RuntimeBundle,
+    cfg: AppConfig,
+    costs: Mapping[str, ModelCost],
+    *,
+    dev: bool,
+) -> Callable[[], str]:
+    def render_stats() -> str:
+        rt.telemetry.flush()
+        _, body = _build_stats_report(cfg, costs, dev=dev)
+        return body
+
+    return render_stats
+
+
 async def run_console_cli(
     args: CliArgs,
     cfg: AppConfig,
@@ -381,18 +427,12 @@ async def run_console_cli(
         http_client=http_client,
     ) as rt:
         await _warmup_local_prefix(rt.engine, cfg, args.backend, out)
-
-        def render_stats() -> str:
-            rt.telemetry.flush()
-            _, body = _build_stats_report(cfg, costs, dev=args.dev)
-            return body
-
         await ConsoleTransport(
             rt.engine,
             rt.sessions,
             rt.timers,
-            stats_fn=render_stats,
-            session_id=args.session_id,
+            stats_fn=_make_stats_renderer(rt, cfg, costs, dev=args.dev),
+            session_id=args.session_id or "local",
             tone=args.tone,
             backend=args.backend,
             input_fn=input_fn,
@@ -401,17 +441,103 @@ async def run_console_cli(
         return 0
 
 
+async def _reap_web_timers(
+    timers: TimerManager,
+    out: OutputFn,
+    stop_event: asyncio.Event,
+    *,
+    poll_interval_s: float = 0.5,
+) -> None:
+    while not stop_event.is_set():
+        for entry in timers.pop_expired():
+            out(f"[alarm] Timer finished: {entry.name}\n")
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=poll_interval_s)
+        except TimeoutError:
+            continue
+
+
+async def run_web_cli(
+    args: CliArgs,
+    cfg: AppConfig,
+    prompts: PromptsConfig,
+    costs: Mapping[str, ModelCost],
+    *,
+    output_fn: OutputFn | None = None,
+    http_client: httpx.AsyncClient | None = None,
+    static_dir: Path | None = None,
+) -> int:
+    cfg = anchor_config_paths(cfg)
+    out = write_stdout if output_fn is None else output_fn
+    loop = asyncio.get_running_loop()
+    web_cfg = (
+        replace(cfg.web, session_id=args.session_id)
+        if args.session_id is not None
+        else cfg.web
+    )
+
+    with _signal_stop_event(loop) as stop_event:
+        from transports.web import WebTransport
+
+        addresses = config.load_addresses(cfg.addresses)
+        async with build_runtime(
+            cfg,
+            prompts,
+            addresses,
+            dev=args.dev,
+            http_client=http_client,
+        ) as rt:
+            await _warmup_local_prefix(
+                rt.engine, cfg, args.backend, out, stop_event=stop_event
+            )
+            if stop_event.is_set():
+                return 0
+
+            transport = WebTransport(
+                web_cfg,
+                rt.engine,
+                rt.sessions,
+                rt.timers,
+                stats_fn=_make_stats_renderer(rt, cfg, costs, dev=args.dev),
+                static_dir=DEFAULT_WEB_UI_DIR if static_dir is None else static_dir,
+                default_tone=args.tone,
+                default_backend=args.backend,
+            )
+            await transport.start()
+            reaper_task: asyncio.Task[None] | None = None
+            try:
+                if not stop_event.is_set():
+                    out(f"Web UI listening on http://{web_cfg.host}:{web_cfg.port}\n")
+                    reaper_task = asyncio.create_task(_reap_web_timers(rt.timers, out, stop_event))
+                    await stop_event.wait()
+            finally:
+                if reaper_task is not None:
+                    reaper_task.cancel()
+                    await asyncio.gather(reaper_task, return_exceptions=True)
+                await transport.close()
+            return 0
+
+
 async def run_voice_cli(
     args: CliArgs,
     cfg: AppConfig,
     prompts: PromptsConfig,
     *,
+    costs: Mapping[str, ModelCost] | None = None,
     output_fn: OutputFn | None = None,
     http_client: httpx.AsyncClient | None = None,
+    static_dir: Path | None = None,
 ) -> int:
     cfg = anchor_config_paths(cfg)
     out = write_stdout if output_fn is None else output_fn
     loop = asyncio.get_running_loop()
+    web_enabled = cfg.web.enabled and not args.no_web
+    # Load costs before audio/model startup so config errors fail fast without sync I/O after ALSA.
+    loaded_costs: Mapping[str, ModelCost] = (
+        (reporting.load_model_costs(args.costs_path) if costs is None else costs)
+        if web_enabled
+        else {}
+    )
 
     with _signal_stop_event(loop) as stop_event:
         # Load ONNX-backed modules before other audio/transport imports on Pi 5.
@@ -471,12 +597,32 @@ async def run_voice_cli(
                         fillers,
                         arbitrator,
                         notifier,
-                        session_id=args.session_id,
+                        session_id=args.session_id or "local",
                         backend=args.backend,
                     )
-                    await transport.run(stop_event=stop_event)
-                    # Check health before AudioDevice.__exit__() marks the device stopped.
-                    return 0 if voice_io.is_healthy else 1
+                    web_transport = None
+                    if web_enabled:
+                        from transports.web import WebTransport
+
+                        web_transport = WebTransport(
+                            cfg.web,
+                            rt.engine,
+                            rt.sessions,
+                            rt.timers,
+                            stats_fn=_make_stats_renderer(rt, cfg, loaded_costs, dev=args.dev),
+                            static_dir=DEFAULT_WEB_UI_DIR if static_dir is None else static_dir,
+                            default_backend=args.backend,
+                        )
+                        await web_transport.start()
+                    try:
+                        if web_transport is not None and stop_event.is_set():
+                            return 0
+                        await transport.run(stop_event=stop_event)
+                        # Check health before AudioDevice.__exit__() marks the device stopped.
+                        return 0 if voice_io.is_healthy else 1
+                    finally:
+                        if web_transport is not None:
+                            await web_transport.close()
 
 
 def main(
@@ -524,6 +670,9 @@ def main(
             if args.text_mode:
                 costs = reporting.load_model_costs(args.costs_path)
                 return asyncio.run(run_console_cli(args, cfg, prompts, costs, output_fn=output_fn))
+            if args.web_mode:
+                costs = reporting.load_model_costs(args.costs_path)
+                return asyncio.run(run_web_cli(args, cfg, prompts, costs, output_fn=output_fn))
             return asyncio.run(run_voice_cli(args, cfg, prompts, output_fn=output_fn))
         except KeyboardInterrupt:
             output_fn("\n")
