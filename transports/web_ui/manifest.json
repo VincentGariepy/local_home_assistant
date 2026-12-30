@@ -1,6 +1,6 @@
 {
-  "name": "Local Home Assistant",
-  "short_name": "Assistant",
+  "name": "Home Assistant",
+  "short_name": "Home Assistant",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#0d1117",
