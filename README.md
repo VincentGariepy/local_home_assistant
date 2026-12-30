@@ -89,6 +89,31 @@ Key flags:
 - `--debug`: enable verbose `DEBUG` logging.
 - `--stats`, `--from-date`, `--to-date`, `--email`, `--monthly-email`: reporting commands.
 
+### Quick Launcher (`lha`)
+
+Install `scripts/lha` on your `PATH` from the repository root to run any mode from any directory with automatic `llama-server` startup/reuse:
+
+```bash
+mkdir -p ~/.local/bin
+ln -sf "$(pwd)/scripts/lha" ~/.local/bin/lha
+```
+
+| Command | Equivalent | `llama-server` |
+| --- | --- | --- |
+| `lha dev-mobile` | `main.py --web --dev --debug` | Auto-start / reuse |
+| `lha dev-all` | `main.py --dev --debug` | Auto-start / reuse |
+| `lha dev-voice` | `main.py --no-web --dev --debug` | Auto-start / reuse |
+| `lha dev-text` | `main.py --text --dev --debug` | Auto-start / reuse |
+| `lha prod-mobile` | `main.py --web` | Auto-start / reuse |
+| `lha prod-all` | `main.py` | Auto-start / reuse |
+| `lha prod-voice` | `main.py --no-web` | Auto-start / reuse |
+| `lha stats` | `main.py --stats` | Skipped |
+| `lha dev-stats` | `main.py --stats --dev` | Skipped |
+| `lha soak` | `benchmarks/bench_soak.py --turns 10` | Auto-start / reuse |
+| `lha help` | Print usage & modes | Skipped |
+
+Extra flags are forwarded verbatim (e.g., `lha dev-text --backend gemini`, `lha stats --email`, `lha soak --turns 5 --skip-voice-models`). If `llama-server` is already running on `127.0.0.1:8080`, `lha` reuses it (or waits for it if it is still loading with `HTTP 503`) without stopping it on exit; otherwise it starts one with the locked `deploy/llama-server.service` flags (model overridable via `LHA_MODEL`, log via `LHA_LLAMA_LOG`) and stops it on exit. Passing `--backend gemini` or `--help` skips `llama-server`.
+
 ## Spoken Routing Cues
 
 In `hybrid` mode (`core/routing.py`):

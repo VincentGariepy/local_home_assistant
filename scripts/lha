@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+REPO_ROOT="$(dirname "$(dirname "$SCRIPT_PATH")")"
+PYTHON_BIN="$REPO_ROOT/.venv/bin/python"
+LLAMA_BIN="$REPO_ROOT/vendor/llama.cpp/build/bin/llama-server"
+LLAMA_MODEL="${LHA_MODEL:-$REPO_ROOT/models/llm/LFM3-1.7B-Q8_0.gguf}"
+LLAMA_LOG="${LHA_LLAMA_LOG:-${XDG_RUNTIME_DIR:-$REPO_ROOT/logs}/llama-server.log}"
+LLAMA_HEALTH_URL="http://127.0.0.1:8080/health"
+POLL_INTERVAL="${LHA_POLL_INTERVAL:-1}"
+readonly CURL_CONN_REFUSED=7
+readonly CURL_TIMEOUT=28
+LLAMA_PID=""
+CMD_PID=""
+HEALTH_CODE=""
+HEALTH_RC=0
+
+die() { echo "[lha] Error: $*" >&2; exit 1; }
+
+usage() {
+    cat <<'EOF'
+Usage: lha <mode> [extra flags...]
+
+Modes:
+  dev-mobile   Standalone mobile Web UI (--web --dev --debug)
+  dev-all      Voice daemon + co-hosted Web UI (--dev --debug)
+  dev-voice    Voice daemon only (--no-web --dev --debug)
+  dev-text     Interactive console chat (--text --dev --debug)
+  prod-mobile  Standalone mobile Web UI (--web)
+  prod-all     Voice daemon + co-hosted Web UI
+  prod-voice   Voice daemon only (--no-web)
+  stats        Production telemetry & cost report (--stats)
+  dev-stats    Dev telemetry & cost report (--stats --dev)
+  soak         Co-tenancy soak benchmark (defaults to --turns 10)
+  help         Show this help message
+
+Env: LHA_MODEL, LHA_LLAMA_LOG, LHA_DRY_RUN=1
+EOF
+}
+
+probe_llama_health() {
+    HEALTH_RC=0
+    HEALTH_CODE="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "$LLAMA_HEALTH_URL" 2>/dev/null)" || HEALTH_RC=$?
+}
+
+tail_llama_log() {
+    [[ -f "$LLAMA_LOG" ]] || return 0
+    echo "[lha] Last lines of $LLAMA_LOG:" >&2
+    tail -n 30 "$LLAMA_LOG" >&2 || true
+}
+
+wait_pid_or_kill() {
+    local pid="$1" steps=$(( $2 * 10 )) i
+    for (( i = 0; i < steps; i++ )); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -KILL "$pid" 2>/dev/null || true
+    fi
+    wait "$pid" 2>/dev/null || true
+}
+
+cleanup_llama() {
+    local pid="$LLAMA_PID"
+    LLAMA_PID=""
+    [[ -n "$pid" ]] || return 0
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "[lha] Stopping llama-server (pid $pid)..." >&2
+        kill -TERM "$pid" 2>/dev/null || true
+        wait_pid_or_kill "$pid" 5
+    else
+        wait "$pid" 2>/dev/null || true
+    fi
+}
+
+handle_signal() {
+    local sig="$1" exit_code="$2"
+    trap '' INT TERM HUP
+    trap - EXIT
+    if [[ -n "$CMD_PID" ]] && kill -0 "$CMD_PID" 2>/dev/null; then
+        if [[ "$sig" == "INT" ]]; then
+            # Brief delay avoids duplicate KeyboardInterrupt during tty Ctrl-C while still handling kill -INT.
+            sleep 0.2
+            if kill -0 "$CMD_PID" 2>/dev/null; then
+                kill -INT "$CMD_PID" 2>/dev/null || true
+            fi
+        else
+            kill -TERM "$CMD_PID" 2>/dev/null || true
+        fi
+        wait_pid_or_kill "$CMD_PID" 5
+    fi
+    cleanup_llama
+    exit "$exit_code"
+}
+
+wait_for_existing_llama() {
+    echo "[lha] Existing llama-server on 127.0.0.1:8080 is loading; waiting..." >&2
+    local attempt
+    for (( attempt = 1; attempt <= 110; attempt++ )); do
+        sleep "$POLL_INTERVAL"
+        probe_llama_health
+        if [[ "$HEALTH_CODE" == "200" ]]; then
+            echo "[lha] Reusing running llama-server on 127.0.0.1:8080" >&2
+            return 0
+        fi
+        if [[ "$HEALTH_CODE" == "000" && "$HEALTH_RC" -eq "$CURL_CONN_REFUSED" ]]; then
+            die "Existing llama-server on 127.0.0.1:8080 stopped while loading."
+        fi
+        if [[ "$HEALTH_CODE" != "503" && ! ( "$HEALTH_CODE" == "000" && "$HEALTH_RC" -eq "$CURL_TIMEOUT" ) ]]; then
+            die "Unexpected /health response while waiting (HTTP $HEALTH_CODE, curl exit $HEALTH_RC)."
+        fi
+    done
+    die "Existing llama-server on 127.0.0.1:8080 timed out waiting for /health."
+}
+
+ensure_llama_server() {
+    command -v curl >/dev/null 2>&1 || die "curl is required for llama-server health checks."
+    probe_llama_health
+    if [[ "$HEALTH_CODE" == "200" ]]; then
+        echo "[lha] Reusing running llama-server on 127.0.0.1:8080" >&2
+        return 0
+    fi
+    if [[ "$HEALTH_CODE" == "503" || ( "$HEALTH_CODE" == "000" && "$HEALTH_RC" -eq "$CURL_TIMEOUT" ) ]]; then
+        wait_for_existing_llama
+        return 0
+    fi
+    if [[ "$HEALTH_CODE" != "000" || "$HEALTH_RC" -ne "$CURL_CONN_REFUSED" ]]; then
+        die "Unexpected response from 127.0.0.1:8080/health (HTTP $HEALTH_CODE, curl exit $HEALTH_RC)."
+    fi
+
+    [[ -x "$LLAMA_BIN" ]] || die "llama-server binary not found or not executable: $LLAMA_BIN"
+    [[ -f "$LLAMA_MODEL" ]] || die "GGUF model not found: $LLAMA_MODEL"
+    mkdir -p "$(dirname "$LLAMA_LOG")"
+    [[ ! -L "$LLAMA_LOG" ]] || die "Refusing to write log to symlink: $LLAMA_LOG"
+
+    echo "[lha] Starting llama-server (model: $(basename "$LLAMA_MODEL"), log: $LLAMA_LOG)..." >&2
+    trap cleanup_llama EXIT
+    trap 'handle_signal INT 130' INT
+    trap 'handle_signal TERM 143' TERM
+    trap 'handle_signal HUP 129' HUP
+
+    "$LLAMA_BIN" -m "$LLAMA_MODEL" --host 127.0.0.1 --port 8080 \
+        -c 4096 -np 1 -t 3 -fa on -ctk q8_0 -ctv q8_0 \
+        --jinja --reasoning-format auto </dev/null >"$LLAMA_LOG" 2>&1 &
+    LLAMA_PID=$!
+
+    local attempt
+    for (( attempt = 1; attempt <= 110; attempt++ )); do
+        if ! kill -0 "$LLAMA_PID" 2>/dev/null; then
+            echo "[lha] Error: llama-server (pid $LLAMA_PID) exited before becoming healthy." >&2
+            tail_llama_log
+            exit 1
+        fi
+        probe_llama_health
+        if [[ "$HEALTH_CODE" == "200" ]]; then
+            echo "[lha] llama-server ready (pid $LLAMA_PID)." >&2
+            return 0
+        fi
+        sleep "$POLL_INTERVAL"
+    done
+    echo "[lha] Error: llama-server health check timed out after 110s." >&2
+    tail_llama_log
+    exit 1
+}
+
+print_dry_run() {
+    local i
+    printf 'NEEDS_LLAMA=%d\nCMD=' "$NEEDS_LLAMA"
+    for (( i = 0; i < ${#CMD[@]}; i++ )); do
+        if (( i > 0 )); then printf ' '; fi
+        printf '%q' "${CMD[$i]}"
+    done
+    printf '\n'
+}
+
+if (( $# == 0 )); then
+    usage >&2
+    exit 2
+fi
+MODE="$1"
+shift
+
+NEEDS_LLAMA=1
+IS_MAIN_MODE=1
+case "$MODE" in
+    help|-h|--help) usage; exit 0 ;;
+    dev-mobile)  CMD=("$PYTHON_BIN" "$REPO_ROOT/main.py" --web --dev --debug "$@") ;;
+    dev-all)     CMD=("$PYTHON_BIN" "$REPO_ROOT/main.py" --dev --debug "$@") ;;
+    dev-voice)   CMD=("$PYTHON_BIN" "$REPO_ROOT/main.py" --no-web --dev --debug "$@") ;;
+    dev-text)    CMD=("$PYTHON_BIN" "$REPO_ROOT/main.py" --text --dev --debug "$@") ;;
+    prod-mobile) CMD=("$PYTHON_BIN" "$REPO_ROOT/main.py" --web "$@") ;;
+    prod-all)    CMD=("$PYTHON_BIN" "$REPO_ROOT/main.py" "$@") ;;
+    prod-voice)  CMD=("$PYTHON_BIN" "$REPO_ROOT/main.py" --no-web "$@") ;;
+    stats)       CMD=("$PYTHON_BIN" "$REPO_ROOT/main.py" --stats "$@"); NEEDS_LLAMA=0 ;;
+    dev-stats)   CMD=("$PYTHON_BIN" "$REPO_ROOT/main.py" --stats --dev "$@"); NEEDS_LLAMA=0 ;;
+    soak)
+        IS_MAIN_MODE=0
+        has_turns=0
+        for arg in "$@"; do
+            if [[ "$arg" == "--" ]]; then break; fi
+            if [[ "$arg" == --turns || "$arg" == --turns=* ]]; then has_turns=1; break; fi
+        done
+        if (( has_turns )); then
+            CMD=("$PYTHON_BIN" "$REPO_ROOT/benchmarks/bench_soak.py" "$@")
+        else
+            CMD=("$PYTHON_BIN" "$REPO_ROOT/benchmarks/bench_soak.py" --turns 10 "$@")
+        fi
+        ;;
+    *)
+        echo "[lha] Error: unknown mode '$MODE'" >&2
+        usage >&2
+        exit 2
+        ;;
+esac
+
+if (( NEEDS_LLAMA == 1 )); then
+    backend="" skip_llama=0 prev=""
+    for arg in "$@"; do
+        if [[ "$arg" == "--" ]]; then break; fi
+        if [[ "$arg" == "-h" || "$arg" == "--help" ]]; then skip_llama=1; continue; fi
+        if [[ "$prev" == "--backend" ]]; then backend="$arg"; prev=""; continue; fi
+        case "$arg" in
+            --backend) prev="--backend" ;;
+            --backend=*) backend="${arg#--backend=}" ;;
+            --stats|--monthly-email)
+                if (( IS_MAIN_MODE )); then skip_llama=1; fi
+                ;;
+        esac
+    done
+    if [[ "$backend" == "gemini" || -n "$prev" ]] || (( skip_llama )); then
+        NEEDS_LLAMA=0
+    fi
+fi
+
+if [[ "${LHA_DRY_RUN:-0}" == "1" ]]; then
+    print_dry_run
+    exit 0
+fi
+
+[[ -x "$PYTHON_BIN" ]] || die "Python venv not found: $PYTHON_BIN (run ./scripts/setup_pi.sh first)"
+if (( NEEDS_LLAMA == 1 )); then ensure_llama_server; fi
+
+# Keep shell alive when we own llama-server so EXIT/signal traps shut it down cleanly.
+# Reset INT/QUIT because POSIX `&` sets SIG_IGN in non-interactive shells, breaking Python Ctrl-C.
+if [[ -n "$LLAMA_PID" ]]; then
+    env --default-signal=INT --default-signal=QUIT "${CMD[@]}" <&0 &
+    CMD_PID=$!
+    rc=0
+    wait "$CMD_PID" || rc=$?
+    CMD_PID=""
+    exit "$rc"
+else
+    exec "${CMD[@]}"
+fi
