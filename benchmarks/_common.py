@@ -12,6 +12,8 @@ from core.config import (
     Tone,
     load_addresses,
 )
+from core.engine import build_dynamic_system_prompt as build_dynamic_system_prompt
+from core.engine import build_static_system_prompt as _engine_build_static_system_prompt
 from core.engine import build_system_prompt as _engine_build_system_prompt
 from tools.calc_tool import CALCULATE_TOOL_SCHEMA
 from tools.places_tools import GET_ROUTE_TOOL_SCHEMA
@@ -66,6 +68,14 @@ def saved_location_keys(
     locations = load_addresses(settings, environ=environ).locations
     keys = set(DEFAULT_LOCATION_KEYS) | set(locations)
     return tuple(sorted(keys, key=lambda key: (key != "home_address", key)))
+
+
+def build_static_system_prompt(
+    prompts: PromptsConfig,
+    location_keys: tuple[str, ...] = (),
+) -> str:
+    addresses = AddressesConfig(locations={key: key for key in location_keys})
+    return _engine_build_static_system_prompt(prompts, addresses)
 
 
 def build_system_prompt(

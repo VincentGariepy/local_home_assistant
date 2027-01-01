@@ -57,9 +57,14 @@ class TestConfigLoading(unittest.TestCase):
         )
 
         prompts = load_prompts()
+        self.assertIn("Quebec", prompts.base_system)
+        self.assertNotIn("sassy", prompts.base_system.lower())
+        self.assertEqual(
+            prompts.system_prompt("neutral"), f"{prompts.base_system}\n{prompts.system['neutral']}"
+        )
         self.assertIn("Quebec", prompts.system_prompt("neutral"))
         self.assertIn("sassy", prompts.system_prompt("sassy").lower())
-        self.assertGreaterEqual(len(prompts.sassy_few_shot), 2)
+        self.assertEqual(len(prompts.sassy_few_shot), 2)
         self.assertTrue(prompts.greetings.for_tone("neutral"))
         self.assertTrue(prompts.greetings.for_tone("sassy"))
 
@@ -163,6 +168,7 @@ class TestConfigValidation(unittest.TestCase):
             ("gem_lvl", lambda: replace(cfg.gemini, thinking_level="X")),  # type: ignore[arg-type]
             ("onnx_ext", lambda: WakeWordEntry("hey_babe", "sassy", 0.5, "m.bin")),
             ("ctx", lambda: replace(cfg, session=replace(cfg.session, max_history_tokens=3900))),
+            ("base_system", lambda: replace(prompts, base_system="   ")),
             ("tone_note", lambda: replace(prompts, tone_switch_note="Switch to {tone} {extra}")),
             ("addr_prefix", lambda: AddressesSettingsConfig("  ", "_ADDRESS")),
             ("addr_alias", lambda: AddressesSettingsConfig("P_", "_S", {"a": "  "})),

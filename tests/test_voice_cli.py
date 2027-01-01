@@ -357,13 +357,17 @@ async def test_run_voice_cli_unhealthy_exit_and_partial_startup_teardown(
     unhealthy = _install_voice_stubs(monkeypatch, device_healthy=False)
     unhealthy_out: list[str] = []
 
-    def ok_tokenize(_req: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"tokens": [1, 2, 3]})
+    def ok_llama(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/tokenize":
+            return httpx.Response(200, json={"tokens": [1, 2, 3]})
+        return httpx.Response(
+            200, content=b'data: {"choices":[{"delta":{"content":"."}}]}\n\ndata: [DONE]\n\n'
+        )
 
     code = await run_voice_cli(
         parse_args([]), _cfg_in_tmp(tmp_path / "unhealthy"), cfg_mod.load_prompts(),
         output_fn=unhealthy_out.append,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(ok_tokenize)),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(ok_llama)),
     )
     assert code == 1
     assert unhealthy_out == []
@@ -381,7 +385,7 @@ async def test_run_voice_cli_unhealthy_exit_and_partial_startup_teardown(
         await run_voice_cli(
             parse_args([]), _cfg_in_tmp(tmp_path / "fail_open"), cfg_mod.load_prompts(),
             output_fn=failing_out.append,
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(ok_tokenize)),
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(ok_llama)),
         )
     assert failing_out == []
     assert failing.transports == []
@@ -402,15 +406,18 @@ async def test_run_voice_cli_sigterm_during_warmup_skips_device_and_transport(
     harness = _install_voice_stubs(monkeypatch, on_warmup=trigger_sigterm)
     out: list[str] = []
 
-    def ok_tokenize(req: httpx.Request) -> httpx.Response:
+    def ok_llama(req: httpx.Request) -> httpx.Response:
         if req.url.path == "/tokenize":
             harness.events.append("tokenize.request")
-        return httpx.Response(200, json={"tokens": [1, 2, 3]})
+            return httpx.Response(200, json={"tokens": [1, 2, 3]})
+        return httpx.Response(
+            200, content=b'data: {"choices":[{"delta":{"content":"."}}]}\n\ndata: [DONE]\n\n'
+        )
 
     code = await run_voice_cli(
         parse_args([]), _cfg_in_tmp(tmp_path), cfg_mod.load_prompts(),
         output_fn=out.append,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(ok_tokenize)),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(ok_llama)),
     )
     assert code == 0
     assert out == []

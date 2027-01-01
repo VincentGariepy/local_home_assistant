@@ -50,6 +50,8 @@ __all__ = [
     "OnFillerCallback",
     "OnNoticeCallback",
     "TurnOutput",
+    "build_dynamic_system_prompt",
+    "build_static_system_prompt",
     "build_system_prompt",
 ]
 
@@ -194,11 +196,9 @@ def _resolve_route(
     return cue
 
 
-def build_system_prompt(
-    prompts: PromptsConfig, tone: Tone, addresses: AddressesConfig, *, today: date
-) -> str:
-    # Date-only (never HH:MM) keeps llama-server's KV prefix cache warm across turns
-    parts = [prompts.system_prompt(tone), f"Today's date is {today.isoformat()}."]
+def build_static_system_prompt(prompts: PromptsConfig, addresses: AddressesConfig) -> str:
+    # Keep messages[0] free of date/tone so llama-server preserves the KV cache across <tools>
+    parts = [prompts.base_system]
     if addresses.locations:
         keys = ", ".join(sorted(addresses.locations, key=lambda key: (key != "home_address", key)))
         parts.append(
@@ -206,6 +206,21 @@ def build_system_prompt(
             f"default to home_address): {keys}."
         )
     return "\n".join(parts)
+
+
+def build_dynamic_system_prompt(
+    prompts: PromptsConfig, tone: Tone, *, today: date
+) -> str:
+    # Date-only (never HH:MM) keeps llama-server's post-tools KV suffix warm across turns
+    return f"Today's date is {today.isoformat()}.\n{prompts.system[tone]}"
+
+
+def build_system_prompt(
+    prompts: PromptsConfig, tone: Tone, addresses: AddressesConfig, *, today: date
+) -> str:
+    static = build_static_system_prompt(prompts, addresses)
+    dynamic = build_dynamic_system_prompt(prompts, tone, today=today)
+    return f"{static}\n{dynamic}"
 
 
 class AssistantEngine:
@@ -240,17 +255,26 @@ class AssistantEngine:
         self._perf_clock = perf_clock
         self._health_fn = health_fn
 
-    async def warmup_prefix_tokens(self, tone: Tone | None = None) -> int | None:
+    async def warmup_prefix_tokens(
+        self,
+        tone: Tone | None = None,
+        *,
+        prefill_kv: bool = True,
+        prefill_tone: Tone | None = None,
+    ) -> int | None:
         tones: tuple[Tone, ...] = ("neutral", "sassy") if tone is None else (tone,)
         today = self._now_fn().date()
+        static_system = build_static_system_prompt(self._prompts, self._addresses)
         schemas = list(self._registry.openai_schemas())
         counts: list[int] = []
         try:
             for item_tone in tones:
+                dynamic_system = build_dynamic_system_prompt(
+                    self._prompts, item_tone, today=today
+                )
                 payload: JsonMap = {
-                    "system": build_system_prompt(
-                        self._prompts, item_tone, self._addresses, today=today
-                    ),
+                    "static_system": static_system,
+                    "dynamic_system": dynamic_system,
                     "few_shot": [
                         {"user": ex.user, "assistant": ex.assistant}
                         for ex in (self._prompts.sassy_few_shot if item_tone == "sassy" else ())
@@ -267,6 +291,40 @@ class AssistantEngine:
             return None
         max_count = max(counts)
         self._sessions.static_prefix_tokens = max_count
+
+        if prefill_kv:
+            active_prefill_tone: Tone = (
+                prefill_tone if prefill_tone is not None else ("neutral" if tone is None else tone)
+            )
+            prefill_dynamic = build_dynamic_system_prompt(
+                self._prompts, active_prefill_tone, today=today
+            )
+            prefill_few_shot = (
+                self._prompts.sassy_few_shot if active_prefill_tone == "sassy" else ()
+            )
+            # LFM3-1.7B's hybrid recurrent cache only plants checkpoints at role=="user" boundaries:
+            # Step 1 checkpoints right after static_system + <tools> so tone switches and midnight
+            # rollovers never re-prefill <tools>; Step 2 warms the active tone's dynamic suffix.
+            static_prefill_messages = build_openai_messages(static_system, (), ".")
+            dynamic_prefill_messages = build_openai_messages(
+                static_system,
+                (),
+                ".",
+                dynamic_system=prefill_dynamic,
+                few_shot=prefill_few_shot,
+            )
+            try:
+                for prefill_messages in (static_prefill_messages, dynamic_prefill_messages):
+                    await self._local_client.stream_chat(
+                        prefill_messages,
+                        schemas,
+                        temperature=0.0,
+                        max_tokens=1,
+                        thinking=False,
+                        thinking_budget=0,
+                    )
+            except LLMError as exc:
+                _LOGGER.warning("Boot KV prefill skipped: %s", exc)
         return max_count
 
     async def handle_text(
@@ -325,13 +383,18 @@ class AssistantEngine:
 
     def _prompt_for_session(
         self, turns: Sequence[TurnRecord], requested_tone: Tone
-    ) -> tuple[str, tuple[FewShotExample, ...]]:
+    ) -> tuple[str, str, tuple[FewShotExample, ...]]:
         # Keep the initial session tone in the system prompt so mid-chat switches preserve KV cache
         system_tone: Tone = turns[0].tone if turns else requested_tone
-        system_prompt = build_system_prompt(
-            self._prompts, system_tone, self._addresses, today=self._now_fn().date()
+        static_system = build_static_system_prompt(self._prompts, self._addresses)
+        dynamic_system = build_dynamic_system_prompt(
+            self._prompts, system_tone, today=self._now_fn().date()
         )
-        return system_prompt, (self._prompts.sassy_few_shot if system_tone == "sassy" else ())
+        return (
+            static_system,
+            dynamic_system,
+            self._prompts.sassy_few_shot if system_tone == "sassy" else (),
+        )
 
     def _ready_gemini_client(self) -> GeminiClient | None:
         client = self._gemini_client
@@ -469,7 +532,10 @@ class AssistantEngine:
         allow_local_fallback: bool,
     ) -> TurnOutput | None:
         await run.emit_filler("tier4")
-        system_prompt, few_shot = self._prompt_for_session(prior_turns, requested_tone)
+        static_system, dynamic_system, few_shot = self._prompt_for_session(
+            prior_turns, requested_tone
+        )
+        system_prompt = f"{static_system}\n{dynamic_system}"
         contents = build_gemini_contents(
             prior_turns, run.user_text, tone_note=tone_note, few_shot=few_shot
         )
@@ -514,9 +580,16 @@ class AssistantEngine:
         for attempt in range(2):
             prior_turns = self._sessions.get_turns(run.session_id)
             tone_note = self._sessions.tone_switch_note(run.session_id, run.tone, self._prompts)
-            system_prompt, few_shot = self._prompt_for_session(prior_turns, run.tone)
+            static_system, dynamic_system, few_shot = self._prompt_for_session(
+                prior_turns, run.tone
+            )
             messages = build_openai_messages(
-                system_prompt, prior_turns, run.user_text, tone_note=tone_note, few_shot=few_shot
+                static_system,
+                prior_turns,
+                run.user_text,
+                dynamic_system=dynamic_system,
+                tone_note=tone_note,
+                few_shot=few_shot,
             )
             try:
                 await self._run_local_loop(messages, run, max_tokens=max_tokens)

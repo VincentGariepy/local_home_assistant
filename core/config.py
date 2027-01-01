@@ -343,6 +343,7 @@ class NoticesConfig:
 
 @dataclass(frozen=True, slots=True)
 class PromptsConfig:
+    base_system: str
     system: Mapping[Tone, str]
     sassy_few_shot: tuple[FewShotExample, ...]
     greetings: TonePhrases
@@ -353,6 +354,7 @@ class PromptsConfig:
     tone_switch_note: str
 
     def __post_init__(self) -> None:
+        _req_non_empty(base_system=self.base_system)
         _check_tone_map(self.system, "system")
         _check(len(self.sassy_few_shot) > 0, "sassy_few_shot must be non-empty")
         fmt_fields = [
@@ -363,7 +365,7 @@ class PromptsConfig:
         _check(fmt_fields == ["tone"], "tone_switch_note must use only '{tone}' format field")
 
     def system_prompt(self, tone: Tone) -> str:
-        return self.system[tone]
+        return f"{self.base_system}\n{self.system[tone]}"
 
 
 @dataclass(frozen=True, slots=True)

@@ -5,7 +5,7 @@ import logging
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 import httpx
@@ -20,7 +20,13 @@ from core.config import (
     load_config,
     load_prompts,
 )
-from core.engine import AssistantEngine, FillerKind
+from core.engine import (
+    AssistantEngine,
+    FillerKind,
+    build_dynamic_system_prompt,
+    build_static_system_prompt,
+    build_system_prompt,
+)
 from core.llm_client import GeminiClient, LocalLlamaClient
 from core.session import SessionStore, TurnRecord
 from core.telemetry import LOGGER_NAME, PiHealth, TelemetryWriter
@@ -129,13 +135,15 @@ async def _engine_env(
     *,
     gemini_api_key: str = "test-key",
     max_tool_rounds: int = 4,
+    now_fn: Callable[[], datetime] | None = None,
 ) -> AsyncIterator[_Env]:
+    clock_now = (lambda: _FIXED_NOW) if now_fn is None else now_fn
     cfg = load_config()
     prompts = load_prompts()
     addresses = AddressesConfig(locations={"chantal_address": "2 Rue B", "home_address": "1 Rue A"})
     timers = TimerManager(clock=lambda: 100.0)
     registry = ToolRegistry(
-        (*timers.tool_specs(), *session_tool_specs(now_fn=lambda: _FIXED_NOW)),
+        (*timers.tool_specs(), *session_tool_specs(now_fn=clock_now)),
         max_output_tokens=cfg.session.tool_output_max_tokens,
         max_retries=cfg.session.max_tool_retries,
     )
@@ -166,7 +174,7 @@ async def _engine_env(
             gemini_client=gemini_client,
             telemetry=telemetry,
             max_tool_rounds=max_tool_rounds,
-            now_fn=lambda: _FIXED_NOW,
+            now_fn=clock_now,
             health_fn=lambda: _FIXED_HEALTH,
         )
         yield _Env(engine, sessions, timers, telemetry, prompts, cfg)
@@ -202,15 +210,58 @@ async def test_mid_chat_tone_switch_keeps_initial_system_prompt(tmp_path: Path) 
         await env.engine.handle_text("More", tone="sassy")
 
         msgs = [_as_list(p["messages"]) for p in payloads]
-        sys_prompts = [str(m[0]["content"]) for m in msgs]
-        assert sys_prompts[0] == sys_prompts[1]
-        assert sys_prompts[1] == sys_prompts[2]
-        assert "2026-12-24" in sys_prompts[0]
-        assert "home_address, chantal_address" in sys_prompts[0]
+        static_prompts = [str(m[0]["content"]) for m in msgs]
+        dynamic_prompts = [str(m[1]["content"]) for m in msgs]
+        assert static_prompts[0] == static_prompts[1] == static_prompts[2]
+        assert dynamic_prompts[0] == dynamic_prompts[1] == dynamic_prompts[2]
+        assert msgs[0][0]["role"] == "system"
+        assert msgs[0][1]["role"] == "system"
+        assert "home_address, chantal_address" in static_prompts[0]
+        assert "2026-12-24" not in static_prompts[0]
+        assert "Persona:" not in static_prompts[0]
+        assert "2026-12-24" in dynamic_prompts[0]
+        assert env.prompts.system["neutral"] in dynamic_prompts[0]
         note = env.prompts.tone_switch_note.format(tone="sassy")
         assert note in str(msgs[1][-1]["content"])
-        assert note in str(msgs[2][3]["content"])
+        assert note in str(msgs[2][4]["content"])
         assert note not in str(msgs[2][-1]["content"])
+
+
+async def test_static_kv_prefix_split_invariant_across_tones_and_midnight(tmp_path: Path) -> None:
+    prompts = load_prompts()
+    addresses = AddressesConfig(locations={"chantal_address": "2 Rue B", "home_address": "1 Rue A"})
+    static_a = build_static_system_prompt(prompts, addresses)
+    static_b = build_static_system_prompt(prompts, addresses)
+    assert static_a == static_b
+    assert "Today's date" not in static_a
+    assert "Persona:" not in static_a
+    assert prompts.system["neutral"] not in static_a
+    assert prompts.system["sassy"] not in static_a
+
+    dyn_neutral = build_dynamic_system_prompt(prompts, "neutral", today=date(2026, 12, 24))
+    dyn_sassy = build_dynamic_system_prompt(prompts, "sassy", today=date(2026, 12, 25))
+    assert dyn_neutral == f"Today's date is 2026-12-24.\n{prompts.system['neutral']}"
+    assert dyn_sassy == f"Today's date is 2026-12-25.\n{prompts.system['sassy']}"
+    assert (
+        build_system_prompt(prompts, "neutral", addresses, today=date(2026, 12, 24))
+        == f"{static_a}\n{dyn_neutral}"
+    )
+
+    now_box = [datetime(2026, 12, 24, 23, 59, tzinfo=UTC)]
+    payloads, handler = _scripted(
+        [_local_text_resp("Neutral reply."), _local_text_resp("Sassy midnight reply.")]
+    )
+    async with _engine_env(tmp_path, handler, now_fn=lambda: now_box[0]) as env:
+        await env.engine.handle_text("Hi", session_id="s1", tone="neutral")
+        now_box[0] = datetime(2026, 12, 25, 0, 1, tzinfo=UTC)
+        await env.engine.handle_text("Hi", session_id="s2", tone="sassy")
+
+        m0 = _as_list(payloads[0]["messages"])
+        m1 = _as_list(payloads[1]["messages"])
+        assert m0[0] == m1[0]
+        assert m0[1] == {"role": "system", "content": dyn_neutral}
+        assert m1[1] == {"role": "system", "content": dyn_sassy}
+        assert m1[2] == {"role": "user", "content": env.prompts.sassy_few_shot[0].user}
 
 
 async def test_local_quality_and_backend_overrides(tmp_path: Path) -> None:
@@ -350,6 +401,14 @@ async def test_gemini_thought_signature_tool_loop_and_cross_backend_history(tmp_
         )
         assert out2.text == "It is 2:30 PM."
         assert fillers == [("tier4", "neutral"), ("tool", "neutral")]
+        gem_sys_parts = _as_list(_as_map(gem_reqs[0]["systemInstruction"])["parts"])
+        expected_gem_sys = build_system_prompt(
+            env.prompts,
+            "neutral",
+            AddressesConfig(locations={"chantal_address": "2 Rue B", "home_address": "1 Rue A"}),
+            today=_FIXED_NOW.date(),
+        )
+        assert gem_sys_parts == [{"text": expected_gem_sys}]
         gem_contents = _as_list(gem_reqs[1]["contents"])
         assert gem_contents[-2]["role"] == "model"
         assert _as_list(gem_contents[-2]["parts"])[0]["thoughtSignature"] == "sig-tool-1"
@@ -359,7 +418,7 @@ async def test_gemini_thought_signature_tool_loop_and_cross_backend_history(tmp_
             {"text": "It is 2:30 PM.", "thoughtSignature": "sig-final"},
         )
         await env.engine.handle_text("Thanks")
-        assert len(_as_list(local_reqs[1]["messages"])) == 6
+        assert len(_as_list(local_reqs[1]["messages"])) == 7
 
 
 async def test_gemini_fallback_404_unconfigured_and_blocks_on_mutation_or_tokens(
@@ -459,23 +518,94 @@ async def test_gemini_replay_empty_offline_tone_switch_and_blocked(tmp_path: Pat
 async def test_warmup_max_across_tones_telemetry_and_tts_ttfa(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
+    chat_payloads: list[JsonMap] = []
+    prefix_tokenizes: list[str] = []
+    fail_chat = False
+
     def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
         if req.url.path == "/tokenize":
-            content = json.loads(req.content.decode("utf-8"))["content"]
+            content = str(body["content"])
+            if "parse_special" not in body:
+                prefix_tokenizes.append(content)
             return httpx.Response(200, json={"tokens": list(range(len(content)))})
+        chat_payloads.append(body)
+        if fail_chat:
+            return httpx.Response(503, text="busy")
         return _local_text_resp("All good.")
 
     async with _engine_env(tmp_path, handler) as env:
-        neutral_count = await env.engine.warmup_prefix_tokens("neutral")
+        neutral_count = await env.engine.warmup_prefix_tokens("neutral", prefill_kv=False)
+        assert chat_payloads == []
+        assert len(prefix_tokenizes) == 1
+
+        prefix_tokenizes.clear()
         max_count = await env.engine.warmup_prefix_tokens()
         assert neutral_count is not None
         assert max_count is not None
         assert max_count > neutral_count
+        assert len(prefix_tokenizes) == 2
         assert env.sessions.static_prefix_tokens == max_count
+        assert len(chat_payloads) == 2
+
+        step1, step2 = chat_payloads
+        for prefill in (step1, step2):
+            assert prefill["temperature"] == 0.0
+            assert prefill["max_tokens"] == 1
+            assert prefill["chat_template_kwargs"] == {"enable_thinking": False}
+            assert prefill["thinking_budget_tokens"] == 0
+            assert len(_as_list(prefill.get("tools"))) > 0
+
+        # Step 1 plants a static-only recurrent checkpoint right after static_system + <tools>
+        step1_msgs = _as_list(step1["messages"])
+        assert len(step1_msgs) == 2
+        assert step1_msgs[0]["role"] == "system"
+        assert "2026-12-24" not in str(step1_msgs[0]["content"])
+        assert step1_msgs[1] == {"role": "user", "content": "."}
+
+        # Step 2 warms the active tone's dynamic suffix + matches Turn 1 byte-for-byte
+        step2_msgs = _as_list(step2["messages"])
+        assert len(step2_msgs) == 3
+        assert step2_msgs[0] == step1_msgs[0]
+        assert step2_msgs[1]["role"] == "system"
+        assert "2026-12-24" in str(step2_msgs[1]["content"])
+        assert env.prompts.system["neutral"] in str(step2_msgs[1]["content"])
+        assert step2_msgs[2] == {"role": "user", "content": "."}
 
         with caplog.at_level(logging.DEBUG, logger=LOGGER_NAME):
             out = await env.engine.handle_text("Status?", stt_ms=45.0, tts_ttfa_fn=lambda: 123.5)
+        turn1 = chat_payloads[-1]
+        assert _as_list(turn1["messages"])[:2] == step2_msgs[:2]
+        assert turn1["tools"] == step2["tools"]
         assert out.telemetry.tts_ttfa_ms == 123.5
         assert len(env.telemetry.turns_log_path.read_text(encoding="utf-8").splitlines()) == 1
         assert "[ROUTE]" in caplog.text
         assert "tts=124ms" in caplog.text
+
+        # Sassy prefill includes sassy_few_shot in Step 2; prefill_tone keeps 2-tone tokenization
+        sassy_cases: tuple[tuple[Tone | None, Tone | None, int], ...] = (
+            ("sassy", None, 1),
+            (None, "sassy", 2),
+        )
+        for tone_arg, prefill_arg, expected_tok_calls in sassy_cases:
+            chat_payloads.clear()
+            prefix_tokenizes.clear()
+            count = await env.engine.warmup_prefix_tokens(tone_arg, prefill_tone=prefill_arg)
+            assert count == max_count
+            assert len(prefix_tokenizes) == expected_tok_calls
+            assert len(chat_payloads) == 2
+            sassy_step2_msgs = _as_list(chat_payloads[1]["messages"])
+            assert sassy_step2_msgs[1]["content"] == build_dynamic_system_prompt(
+                env.prompts, "sassy", today=_FIXED_NOW.date()
+            )
+            assert sassy_step2_msgs[2] == {
+                "role": "user",
+                "content": env.prompts.sassy_few_shot[0].user,
+            }
+            assert sassy_step2_msgs[-1] == {"role": "user", "content": "."}
+
+        fail_chat = True
+        with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+            warn_count = await env.engine.warmup_prefix_tokens("sassy")
+        assert warn_count is not None
+        assert "Boot KV prefill skipped" in caplog.text

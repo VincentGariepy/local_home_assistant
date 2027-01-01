@@ -47,6 +47,7 @@ def _prompts_cfg() -> PromptsConfig:
         gemini_replay_blocked="Already changed something.",
     )
     return PromptsConfig(
+        base_system="Base system.",
         system={"neutral": "Neutral system.", "sassy": "Sassy system."},
         sassy_few_shot=(FewShotExample(user="hi", assistant="hello"),),
         greetings=phrases,
@@ -354,6 +355,28 @@ def test_message_builders_preserve_tone_note_and_isolate_gemini_parts() -> None:
     }
     assert openai_msgs[6] == {"role": "assistant", "content": "gem reply"}
     assert openai_msgs[7] == {"role": "user", "content": "turn 3 question"}
+
+    # Dynamic system message sits at index 1 (after static system, before few_shot & turns)
+    split_msgs = build_openai_messages(
+        "Static sys.",
+        turns,
+        "turn 3 question",
+        dynamic_system="Today's date is 2026-12-24.\nPersona: concise.",
+        few_shot=few_shot,
+    )
+    assert split_msgs[0] == {"role": "system", "content": "Static sys."}
+    assert split_msgs[1] == {
+        "role": "system",
+        "content": "Today's date is 2026-12-24.\nPersona: concise.",
+    }
+    assert split_msgs[2] == {"role": "user", "content": "ex u"}
+    assert split_msgs[3] == {"role": "assistant", "content": "ex a"}
+    assert split_msgs[4] == {"role": "user", "content": "u1"}
+    assert len(split_msgs) == 9
+    assert (
+        build_openai_messages("Static sys.", (), "hi", dynamic_system="   ")
+        == [{"role": "system", "content": "Static sys."}, {"role": "user", "content": "hi"}]
+    )
 
     gemini_contents = build_gemini_contents(
         turns,

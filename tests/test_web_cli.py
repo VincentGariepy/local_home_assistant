@@ -50,6 +50,14 @@ from transports.web import (
 )
 
 
+def _ok_llama(req: httpx.Request) -> httpx.Response:
+    if req.url.path == "/tokenize":
+        return httpx.Response(200, json={"tokens": [1, 2]})
+    return httpx.Response(
+        200, content=b'data: {"choices":[{"delta":{"content":"."}}]}\n\ndata: [DONE]\n\n'
+    )
+
+
 def _cfg_in_tmp(tmp_path: Path, *, web_enabled: bool = True) -> AppConfig:
     base = cfg_mod.load_config()
     tel = TelemetryConfig(
@@ -377,9 +385,7 @@ async def test_run_web_cli_lifecycle_reaper_start_failure_and_sigterm(
         await run_web_cli(
             parse_args(["--web"]), _cfg_in_tmp(tmp_path / "bind_err"),
             cfg_mod.load_prompts(), load_model_costs(), output_fn=fail_out.append,
-            http_client=httpx.AsyncClient(
-                transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"tokens": [1]}))
-            ),
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(_ok_llama)),
         )
     assert "Web UI listening" not in "".join(fail_out)
 
@@ -401,6 +407,25 @@ async def test_run_web_cli_lifecycle_reaper_start_failure_and_sigterm(
     assert sig_code == 0
     assert records == []
     assert sig_out == []
+
+    # Verify --backend gemini still runs /tokenize but skips /v1/chat/completions KV prefill
+    gem_paths: list[str] = []
+
+    def track_llama(req: httpx.Request) -> httpx.Response:
+        gem_paths.append(req.url.path)
+        return _ok_llama(req)
+
+    _patch_web(monkeypatch, events, records, on_start=stop_soon)
+    gem_out: list[str] = []
+    gem_code = await run_web_cli(
+        parse_args(["--web", "--backend", "gemini"]),
+        _cfg_in_tmp(tmp_path / "gemini_only"),
+        cfg_mod.load_prompts(), load_model_costs(), output_fn=gem_out.append,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(track_llama)),
+    )
+    assert gem_code == 0
+    assert "/tokenize" in gem_paths
+    assert "/v1/chat/completions" not in gem_paths
 
 
 def test_main_web_dispatch_and_keyboard_interrupt(
@@ -438,15 +463,12 @@ def test_main_web_dispatch_and_keyboard_interrupt(
 async def test_run_voice_cli_web_cohosting_teardown_and_opt_out(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def ok_tokenize(_req: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"tokens": [1, 2]})
-
     events, records = _stub_voice_and_web(monkeypatch, device_healthy=False)
     code = await run_voice_cli(
         parse_args(["--backend", "local", "--dev"]),
         _cfg_in_tmp(tmp_path / "cohost", web_enabled=True), cfg_mod.load_prompts(),
         output_fn=lambda _s: None,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(ok_tokenize)),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_ok_llama)),
     )
     assert code == 1
     assert len(records) == 1
@@ -462,7 +484,7 @@ async def test_run_voice_cli_web_cohosting_teardown_and_opt_out(
         await run_voice_cli(
             parse_args([]), _cfg_in_tmp(tmp_path / "err", web_enabled=True),
             cfg_mod.load_prompts(), output_fn=lambda _s: None,
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(ok_tokenize)),
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(_ok_llama)),
         )
     assert err_events == [
         "stt.enter", "device.enter", "web.start", "voice.run", "web.close",
@@ -475,7 +497,7 @@ async def test_run_voice_cli_web_cohosting_teardown_and_opt_out(
         await run_voice_cli(
             parse_args([]), _cfg_in_tmp(tmp_path / "bind_fail", web_enabled=True),
             cfg_mod.load_prompts(), output_fn=lambda _s: None,
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(ok_tokenize)),
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(_ok_llama)),
         )
     assert bind_events == [
         "sig.add:SIGINT", "sig.add:SIGTERM", "stt.enter", "device.enter", "web.start",
@@ -487,7 +509,7 @@ async def test_run_voice_cli_web_cohosting_teardown_and_opt_out(
         skip_code = await run_voice_cli(
             parse_args(argv), _cfg_in_tmp(tmp_path / f"skip_{enabled}", web_enabled=enabled),
             cfg_mod.load_prompts(), output_fn=lambda _s: None,
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(ok_tokenize)),
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(_ok_llama)),
         )
         assert skip_code == 0
         assert skip_records == []

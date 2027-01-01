@@ -365,14 +365,18 @@ async def _warmup_local_prefix(
     backend: BackendMode,
     out: OutputFn,
     *,
+    tone: Tone = "neutral",
     stop_event: asyncio.Event | None = None,
 ) -> None:
+    prefill_kv = backend != "gemini"
     if stop_event is None:
-        prefix_tok = await engine.warmup_prefix_tokens()
+        prefix_tok = await engine.warmup_prefix_tokens(prefill_kv=prefill_kv, prefill_tone=tone)
     else:
         if stop_event.is_set():
             return
-        warmup_task = asyncio.create_task(engine.warmup_prefix_tokens())
+        warmup_task = asyncio.create_task(
+            engine.warmup_prefix_tokens(prefill_kv=prefill_kv, prefill_tone=tone)
+        )
         stop_task = asyncio.create_task(stop_event.wait())
         try:
             done, _ = await asyncio.wait(
@@ -426,7 +430,7 @@ async def run_console_cli(
         dev=args.dev,
         http_client=http_client,
     ) as rt:
-        await _warmup_local_prefix(rt.engine, cfg, args.backend, out)
+        await _warmup_local_prefix(rt.engine, cfg, args.backend, out, tone=args.tone)
         await ConsoleTransport(
             rt.engine,
             rt.sessions,
@@ -488,7 +492,7 @@ async def run_web_cli(
             http_client=http_client,
         ) as rt:
             await _warmup_local_prefix(
-                rt.engine, cfg, args.backend, out, stop_event=stop_event
+                rt.engine, cfg, args.backend, out, tone=args.tone, stop_event=stop_event
             )
             if stop_event.is_set():
                 return 0

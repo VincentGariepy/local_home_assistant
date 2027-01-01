@@ -9,6 +9,7 @@ import sys
 import time
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
+from datetime import date, timedelta
 from pathlib import Path
 
 import httpx
@@ -20,7 +21,8 @@ from benchmarks._common import (
     TOOLS,
     JsonMap,
     as_map,
-    build_system_prompt,
+    build_dynamic_system_prompt,
+    build_static_system_prompt,
     clip_preview,
     read_memory_mb,
     read_soc_temp_c,
@@ -37,6 +39,7 @@ from benchmarks._eval import (
 )
 from core.config import AppConfig, PromptsConfig, Tone, load_config, load_prompts
 from core.llm_client import LLMResponse, LocalLlamaClient, ToolCallRequest
+from core.session import build_openai_messages
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,14 +132,25 @@ class LlamaRunner:
     prompts: PromptsConfig
     location_keys: tuple[str, ...] = ()
 
+    async def warmup_static_checkpoint(self) -> None:
+        # Plant a recurrent checkpoint right after static_system + <tools> before timed cases
+        static_system = build_static_system_prompt(self.prompts, location_keys=self.location_keys)
+        await self.llama.stream_chat(
+            build_openai_messages(static_system, (), "."),
+            TOOLS,
+            temperature=0.0,
+            max_tokens=1,
+            thinking=False,
+            thinking_budget=0,
+        )
+
     def base_messages(self, tone: Tone) -> list[JsonMap]:
-        system_text = build_system_prompt(self.prompts, tone, location_keys=self.location_keys)
-        messages: list[JsonMap] = [{"role": "system", "content": system_text}]
-        if tone == "sassy":
-            for example in self.prompts.sassy_few_shot:
-                messages.append({"role": "user", "content": example.user})
-                messages.append({"role": "assistant", "content": example.assistant})
-        return messages
+        static_system = build_static_system_prompt(self.prompts, location_keys=self.location_keys)
+        dynamic_system = build_dynamic_system_prompt(self.prompts, tone, today=date.today())
+        few_shot = self.prompts.sassy_few_shot if tone == "sassy" else ()
+        return build_openai_messages(
+            static_system, (), "", dynamic_system=dynamic_system, few_shot=few_shot
+        )[:-1]
 
     async def stream(
         self,
@@ -296,10 +310,12 @@ class LlamaRunner:
         )
 
     async def run_kv_check(self, temp: float) -> KvCheck:
-        # Prepend nonce at token prefix 0 (both tool block and system prompt) so Turn 1 is cold
+        # Prepend nonce at token prefix 0 (tool block + static system) so Turn 1 is cold, then
+        # verify Turn 2 reuses Step 1's recurrent checkpoint across a tone switch and next day.
         nonce = f"[kv:{time.monotonic_ns()}] "
-        messages = self.base_messages("neutral")
-        messages[0] = {"role": "system", "content": f"{nonce}{messages[0]['content']}"}
+        static_system = (
+            f"{nonce}{build_static_system_prompt(self.prompts, location_keys=self.location_keys)}"
+        )
         fn0 = as_map(TOOLS[0].get("function"))
         busted_tool0: JsonMap = {
             **TOOLS[0],
@@ -307,11 +323,26 @@ class LlamaRunner:
         }
         kv_tools: tuple[JsonMap, ...] = (busted_tool0, *TOOLS[1:])
 
-        messages.append({"role": "user", "content": "What is the capital of Canada?"})
-        turn1 = await self.stream(messages, temp, thinking=False, tools=kv_tools)
-        messages.append({"role": "assistant", "content": turn1.text or "Ottawa."})
-        messages.append({"role": "user", "content": "How far is it from Montreal?"})
-        turn2 = await self.stream(messages, temp, thinking=False, tools=kv_tools)
+        turn1_messages = build_openai_messages(static_system, (), ".")
+        turn1 = await self.llama.stream_chat(
+            turn1_messages,
+            kv_tools,
+            temperature=0.0,
+            max_tokens=1,
+            thinking=False,
+            thinking_budget=0,
+        )
+        tomorrow_sassy = build_dynamic_system_prompt(
+            self.prompts, "sassy", today=date.today() + timedelta(days=1)
+        )
+        turn2_messages = build_openai_messages(
+            static_system,
+            (),
+            "What is the capital of Canada?",
+            dynamic_system=tomorrow_sassy,
+            few_shot=self.prompts.sassy_few_shot,
+        )
+        turn2 = await self.stream(turn2_messages, temp, thinking=False, tools=kv_tools)
 
         if turn2.cache_n is not None and turn2.prompt_n is not None and turn1.prompt_n is not None:
             cache_hit = (
@@ -424,6 +455,7 @@ async def _run_async(args: CliArgs, cfg: AppConfig, prompts: PromptsConfig) -> N
             prompts=prompts,
             location_keys=location_keys,
         )
+        await runner.warmup_static_checkpoint()
         for temp in args.temps:
             outcomes = tuple([await runner.run_case(case, temp) for case in cases])
             kv_check = await runner.run_kv_check(temp)

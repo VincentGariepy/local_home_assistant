@@ -95,6 +95,7 @@ class _FakeTTS:
 
 def _make_prompts() -> PromptsConfig:
     return PromptsConfig(
+        base_system="Base.",
         system=MappingProxyType({"neutral": "Neutral.", "sassy": "Sassy."}),
         sassy_few_shot=(FewShotExample(user="Hi?", assistant="Hey."),),
         greetings=TonePhrases(neutral=("Yes?", "Go ahead.", "Listening."), sassy=("What?",)),

@@ -283,10 +283,13 @@ def build_openai_messages(
     turns: Sequence[TurnRecord],
     user_text: str,
     *,
+    dynamic_system: str | None = None,
     tone_note: str | None = None,
     few_shot: Sequence[FewShotExample] = (),
 ) -> list[JsonMap]:
     messages: list[JsonMap] = [{"role": "system", "content": system_prompt}]
+    if dynamic_system and dynamic_system.strip():
+        messages.append({"role": "system", "content": dynamic_system})
     for ex in few_shot:
         messages.append({"role": "user", "content": ex.user})
         messages.append({"role": "assistant", "content": ex.assistant})
